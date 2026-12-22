@@ -121,6 +121,10 @@ class SettingsActivity : Activity() {
         btnSwcPrev.setOnClickListener { beginSwcBind("prev", "Previous Track") }
         btnSwcVoice.setOnClickListener { beginSwcBind("voice", "Voice Assistant") }
 
+        findViewById<Button>(R.id.btn_rerun_setup).setOnClickListener {
+            startActivity(Intent(this, SetupWizardActivity::class.java))
+        }
+
         findViewById<Button>(R.id.btn_open_advanced_diag).setOnClickListener {
             startActivity(Intent(this, DiagnosticsActivity::class.java))
         }
@@ -204,9 +208,9 @@ class SettingsActivity : Activity() {
         btnMode.text = "Connection Mode: ${CockpitPrefs.modeLabel()}"
         btnPriorityPhone.text = "Priority Phone: ${CockpitPrefs.priorityPhoneName.ifBlank { "Automatic" }}"
         btnBootAuto.text = "Auto-Connect on Startup: ${if (CockpitPrefs.bootAutoStart) "ON" else "OFF"}"
-        btnDisplaySize.text = "Display Size: ${CockpitPrefs.displaySizeLabel()}"
+        btnDisplaySize.text = "Resolution: ${CockpitPrefs.displaySizeLabel()}"
         btnDayNight.text = "Day / Night: ${CockpitPrefs.dayNightLabel()}"
-        btnBtAudio.text = "Audio via Car Bluetooth: ${if (CockpitPrefs.musicViaCarBt) "ON" else "OFF"}"
+        btnBtAudio.text = "Music via Car Bluetooth: ${if (CockpitPrefs.musicViaCarBt) "ON" else "OFF"}"
         btnSwcPlay.text = "Play / Pause: ${CockpitPrefs.swcPlayPause}"
         btnSwcNext.text = "Next: ${CockpitPrefs.swcNext}"
         btnSwcPrev.text = "Previous: ${CockpitPrefs.swcPrev}"

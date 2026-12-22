@@ -13,6 +13,12 @@
         tools:ignore="ProtectedPermissions" />
     <!-- Needed for LocalOnlyHotspot/SSID visibility on Android 8.1 (no GPS tracking) -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission
+        android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="tiramisu" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- Bluetooth (API 26-27 legacy + API 31+ runtime guard for preview devices) -->
     <uses-permission android:name="android.permission.BLUETOOTH" />
@@ -86,6 +92,13 @@
             android:name=".SettingsActivity"
             android:exported="false"
             android:label="@string/title_settings"
+            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode" />
+
+        <activity
+            android:name=".SetupWizardActivity"
+            android:exported="false"
+            android:label="Setup"
             android:screenOrientation="landscape"
             android:configChanges="orientation|screenSize|keyboardHidden|uiMode" />
 

@@ -68,14 +68,14 @@ jobs:
       - name: Prepare APK artifact
         run: |
           mkdir -p release-assets
-          cp app/build/outputs/apk/debug/app-debug.apk release-assets/CarPlay-TS7-debug.apk
+          cp app/build/outputs/apk/debug/app-debug.apk release-assets/CarPlay-TS7.apk
           ls -lh release-assets/
 
       - name: Upload APK as workflow artifact
         uses: actions/upload-artifact@v7
         with:
-          name: CarPlay-TS7-debug-apk
-          path: release-assets/CarPlay-TS7-debug.apk
+          name: CarPlay-TS7-apk
+          path: release-assets/CarPlay-TS7.apk
 
       - name: Determine release tag
         id: rel_tag
@@ -99,8 +99,8 @@ jobs:
           make_latest: "true"
           body: |
             Automated build of **CarPlay** (`com.custom.autolink`) for Topway TS7 / Unisoc UIS8141E.
+            - Real Protocol Base: `andreknieriem/open-headunit` (Android Auto + Native CarPlay iAP2/AirPlay/CDC-NCM) + `DiPlay` hotspot/audio-focus + `DiAuto` BT wake policy
             - Portable ABIs: `armeabi-v7a` (`-march=armv7-a -mfpu=neon -O3`) & `arm64-v8a`
-            - Native Audio: C++ **Oboe** forcing `oboe::AudioApi::OpenSLES` with 3-channel PCM mixer + resampler
-            - Video: Zero-copy H.264 Baseline/Main `MediaCodec` -> `SurfaceView`
-            - Clean, driver-friendly two-column Home UI + full-screen projection + Settings -> About -> Advanced Diagnostics
-          files: release-assets/CarPlay-TS7-debug.apk
+            - Native Audio: C++ **Oboe** forcing `oboe::AudioApi::OpenSLES` (260 ms media / 110 ms nav-voice bounded buffers)
+            - Video: Zero-copy H.264 Baseline/Main `MediaCodec` -> `SurfaceView` (drop stale > 33 ms)
+          files: release-assets/CarPlay-TS7.apk

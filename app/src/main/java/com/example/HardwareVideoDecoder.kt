@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - Supports instant rebindSurface() for Reverse Camera survival (<0.5s resume).
  */
 class HardwareVideoDecoder(
-    private val onRequestKeyframe: (() -> Unit)? = null
+    var onRequestKeyframe: (() -> Unit)? = null
 ) {
 
     private var codec: MediaCodec? = null

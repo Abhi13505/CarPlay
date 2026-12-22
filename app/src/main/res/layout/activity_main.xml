@@ -69,9 +69,32 @@
                 android:layout_marginTop="16dp"
                 android:fontFamily="sans-serif-medium"
                 android:gravity="center"
-                android:text="@string/status_not_connected"
+                android:text="Ready"
                 android:textColor="@color/text_primary"
                 android:textSize="26sp" />
+
+            <TextView
+                android:id="@+id/tv_status_detail"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:gravity="center"
+                android:maxLines="2"
+                android:textColor="@color/text_secondary"
+                android:textSize="14sp"
+                android:visibility="gone" />
+
+            <Button
+                android:id="@+id/btn_fix_blocker"
+                style="@style/CockpitActionButton"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:layout_marginTop="10dp"
+                android:paddingLeft="24dp"
+                android:paddingRight="24dp"
+                android:text="Fix"
+                android:textSize="14sp"
+                android:visibility="gone" />
 
             <View
                 android:layout_width="1dp"

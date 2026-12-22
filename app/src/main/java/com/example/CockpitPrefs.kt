@@ -71,6 +71,10 @@ object CockpitPrefs {
     @Volatile var swcVoice: Int = KeyEvent.KEYCODE_VOICE_ASSIST
 
     @Volatile var suppressedP11Mac: String = ""
+    @Volatile var setupCompleted: Boolean = false
+        private set
+    @Volatile var carplayKeySkipped: Boolean = false
+        private set
 
     fun init(context: Context) {
         if (prefs != null) return
@@ -83,8 +87,8 @@ object CockpitPrefs {
         fpsCap = sp.getInt("fps_cap", 30)
         decoderMode = sp.getInt("decoder_mode", DECODER_HW_OMX)
         dayNightMode = sp.getInt("day_night_mode", THEME_AUTO_SOLAR_ILL)
-        mediaBufferMs = sp.getInt("media_buf_ms", 260)
-        voiceNavBufferMs = sp.getInt("voice_buf_ms", 110)
+        mediaBufferMs = sp.getInt("media_buf_ms", 260).coerceIn(220, 300)
+        voiceNavBufferMs = sp.getInt("voice_buf_ms", 110).coerceIn(100, 120)
         streamMusicOverride = sp.getBoolean("stream_music_override", true)
         musicViaCarBt = sp.getBoolean("music_via_car_bt", false)
         profile11Suppress = sp.getBoolean("p11_suppress", true)
@@ -101,6 +105,8 @@ object CockpitPrefs {
         swcPrev = sp.getInt("swc_prev", KeyEvent.KEYCODE_MEDIA_PREVIOUS)
         swcVoice = sp.getInt("swc_voice", KeyEvent.KEYCODE_VOICE_ASSIST)
         suppressedP11Mac = sp.getString("suppressed_p11_mac", "") ?: ""
+        setupCompleted = sp.getBoolean("setup_completed", false)
+        carplayKeySkipped = sp.getBoolean("carplay_key_skipped", false)
     }
 
     fun videoWidth(): Int = if (resolutionPreset == RES_1024x600) 1024 else 800
@@ -143,7 +149,7 @@ object CockpitPrefs {
         else -> "Auto"
     }
 
-    fun displaySizeLabel(): String = if (resolutionPreset == RES_1024x600) "Standard" else "Smooth / Low-Lag"
+    fun displaySizeLabel(): String = if (resolutionPreset == RES_1024x600) "Sharp 1024×600" else "Smooth 800×480"
 
     fun dayNightLabel(): String = when (dayNightMode) {
         THEME_ALWAYS_DARK -> "Dark"
@@ -187,5 +193,15 @@ object CockpitPrefs {
     fun saveSuppressedP11MacSync(mac: String) {
         suppressedP11Mac = mac
         prefs?.edit()?.putString("suppressed_p11_mac", mac)?.commit()
+    }
+
+    fun setSetupCompleted(done: Boolean) {
+        setupCompleted = done
+        prefs?.edit()?.putBoolean("setup_completed", done)?.apply()
+    }
+
+    fun setCarPlayKeySkipped(skipped: Boolean) {
+        carplayKeySkipped = skipped
+        prefs?.edit()?.putBoolean("carplay_key_skipped", skipped)?.apply()
     }
 }

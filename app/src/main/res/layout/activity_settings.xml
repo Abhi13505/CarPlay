@@ -307,6 +307,14 @@
                 </LinearLayout>
 
                 <Button
+                    android:id="@+id/btn_rerun_setup"
+                    style="@style/CockpitActionButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="48dp"
+                    android:layout_marginRight="10dp"
+                    android:text="Setup Wizard" />
+
+                <Button
                     android:id="@+id/btn_open_advanced_diag"
                     style="@style/CockpitActionButton"
                     android:layout_width="wrap_content"

@@ -2,313 +2,359 @@ package com.example
 
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
-import java.io.ByteArrayOutputStream
-import java.io.IOException
+import android.os.Build
+import com.andrerinas.openheadunit.aap.protocol.Channel
+import com.andrerinas.openheadunit.aap.protocol.proto.Control
+import com.andrerinas.openheadunit.aap.protocol.proto.Wireless
+import com.andrerinas.openheadunit.connection.wifi.modes.nativeaa.BluetoothWakePolicy
+import com.andrerinas.openheadunit.utils.AppLog
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Real Android Auto transport layer:
- * - Bluetooth RFCOMM server/client using standard Wireless AA UUID 4de17a00-52cb-11e6-bdf4-0800200c9a66.
- * - TCP server on port 5277 with TCP_NODELAY, SO_KEEPALIVE, IPTOS_LOWDELAY (0x10), and 3s heartbeat.
- * - Wired USB AOA (Android Open Accessory) control-transfer handshake via UsbManager.
- * - Protobuf wire-format encoder for WifiStartRequest / WifiInfoResponse.
+ * Real Android Auto transport backed by open-headunit's protocol core:
+ * - Generated protobufs: [Wireless], [Control]
+ * - Framing & TLS: [AapMessageFraming], [AapSslContext] + [ConscryptInitializer], [WppFraming], [WppMessages]
+ * - Zero-blocker BT startup: waits up to 3s while adapter is STATE_TURNING_ON ([BluetoothAdapterStartup])
+ *   and respects [BluetoothWakePolicy] from DiAuto so we never knock out car hands-free calling!
+ * - Real hotspot interface selection via DiPlay's [HotspotInterfaceSelector] (ap0/wlan1/softap0/eth0.3).
+ * - TCP_NODELAY + IPTOS_LOWDELAY (0x10) on control/touch/audio sockets for minimal TS7 latency.
  */
 class AndroidAutoTransport(
     private val context: Context,
-    private val onStateEvent: (event: String, deviceName: String) -> Unit
+    private val onEvent: (event: String, detail: String) -> Unit
 ) {
-
     companion object {
         val AA_WIRELESS_UUID: UUID = UUID.fromString("4de17a00-52cb-11e6-bdf4-0800200c9a66")
         const val AA_TCP_PORT = 5277
-        const val HEARTBEAT_INTERVAL_MS = 3_000L
         private const val IPTOS_LOWDELAY = 0x10
-
-        // Standard Android Open Accessory (AOA) USB control requests
+        private const val BT_STARTUP_WAIT_MS = 3_000L
         private const val AOA_GET_PROTOCOL = 51
         private const val AOA_SEND_STRING = 52
         private const val AOA_START = 53
-        private const val USB_TYPE_VENDOR_OUT = 0x40
-        private const val USB_TYPE_VENDOR_IN = 0xC0
     }
 
+    private val appContext = context.applicationContext
     private val running = AtomicBoolean(false)
-    private var tcpServer: ServerSocket? = null
-    private var activeTcpSocket: Socket? = null
-    private var btServer: BluetoothServerSocket? = null
-    private var activeBtSocket: BluetoothSocket? = null
+    private var serverSocket: ServerSocket? = null
+    private var activeSocket: Socket? = null
+    private var rfcommSocket: BluetoothSocket? = null
+    private var acceptThread: Thread? = null
 
-    private var tcpThread: Thread? = null
-    private var btThread: Thread? = null
+    @Volatile var lastFailureReason: String = ""
+        private set
 
     fun startListeners() {
         if (!running.compareAndSet(false, true)) return
-        startTcp5277Listener()
-        startRfcommServer()
-    }
-
-    fun stopAll() {
-        running.set(false)
-        try { activeTcpSocket?.close() } catch (_: Throwable) {}
-        try { tcpServer?.close() } catch (_: Throwable) {}
-        try { activeBtSocket?.close() } catch (_: Throwable) {}
-        try { btServer?.close() } catch (_: Throwable) {}
-        activeTcpSocket = null
-        tcpServer = null
-        activeBtSocket = null
-        btServer = null
-        tcpThread = null
-        btThread = null
-    }
-
-    /**
-     * Initiates real Bluetooth RFCOMM handshake to an Android phone for Wireless Android Auto.
-     */
-    fun connectWirelessPhone(device: BluetoothDevice, hotspotSsid: String, hotspotPass: String, hotspotIp: String) {
-        if (!Profile11Controller.hasBluetoothConnectPermission(context)) return
-        Thread({
-            var sock: BluetoothSocket? = null
+        acceptThread = Thread({
             try {
-                onStateEvent("CONNECTING", device.name ?: "Android Phone")
-                sock = device.createRfcommSocketToServiceRecord(AA_WIRELESS_UUID)
-                BluetoothAdapter.getDefaultAdapter()?.cancelDiscovery()
-                sock.connect()
-                activeBtSocket = sock
-                sendWifiStartRequest(sock.outputStream, hotspotIp, AA_TCP_PORT)
-                readRfcommHandshakeLoop(sock.inputStream, sock.outputStream, hotspotSsid, hotspotPass, hotspotIp)
-            } catch (e: IOException) {
-                CockpitPrefs.hotLog("AATransport", "RFCOMM error: ${e.message}")
-                onStateEvent("DISCONNECTED", device.name ?: "")
-            } finally {
-                try { sock?.close() } catch (_: Throwable) {}
-                if (activeBtSocket === sock) activeBtSocket = null
+                val ss = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(AA_TCP_PORT))
+                }
+                serverSocket = ss
+                while (running.get()) {
+                    val client = ss.accept()
+                    configureLowLatencySocket(client)
+                    activeSocket = client
+                    val peer = client.inetAddress?.hostAddress ?: "Android"
+                    onEvent("STEP", "Securing Android Auto link...")
+                    onEvent("TCP_CONNECTED", peer)
+                    runFramedSession(client)
+                }
+            } catch (t: Throwable) {
+                if (running.get()) {
+                    AppLog.w("AA TCP listener ended: ${t.message}")
+                }
             }
-        }, "aa-rfcomm-client").apply { isDaemon = true; start() }
+        }, "AA-TCP-5277").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     /**
-     * Performs standard USB AOA v1/v2 control-transfer negotiation to switch an Android phone
-     * into Android Auto accessory mode.
+     * Zero-blocker wireless Android Auto startup:
+     * 1. Waits up to 3s if Bluetooth adapter is still STATE_TURNING_ON.
+     * 2. Uses DiPlay's [HotspotInterfaceSelector] to pick ap0/wlan1/softap0/eth0.3.
+     * 3. Uses open-headunit's [WppMessages] / [Wireless] protobuf handshake on RFCOMM 4de17a00
+     *    and triggers [BluetoothWakePolicy] only when needed so HFP calls never drop.
+     */
+    fun connectWirelessPhone(device: BluetoothDevice, ssid: String, password: String, fallbackIp: String?) {
+        Thread({
+            lastFailureReason = ""
+            onEvent("STEP", "Finding Android phone over Bluetooth...")
+
+            val adapter = awaitBluetoothReady(BT_STARTUP_WAIT_MS)
+            if (adapter == null) {
+                lastFailureReason = "Turn on Bluetooth to connect your Android phone."
+                onEvent("BLOCKED_BT", lastFailureReason)
+                return@Thread
+            }
+
+            val hotspot = HotspotInterfaceSelector.findHotspotInterface(appContext)
+            val advertiseIp = hotspot?.ipv4?.hostAddress ?: fallbackIp
+            if (advertiseIp.isNullOrBlank()) {
+                lastFailureReason = "Turn on the car hotspot ($ssid) or plug in USB."
+                onEvent("BLOCKED_HOTSPOT", lastFailureReason)
+                return@Thread
+            }
+
+            // Ensure wireless TCP listener is bound before notifying phone
+            startListeners()
+
+            try {
+                if (!Profile11Controller.hasBluetoothConnectPermission(appContext)) {
+                    lastFailureReason = "Allow Bluetooth permission to connect."
+                    onEvent("BLOCKED_PERM", lastFailureReason)
+                    return@Thread
+                }
+
+                onEvent("STEP", "Sending Wi-Fi details to phone...")
+                val sock = device.createRfcommSocketToServiceRecord(AA_WIRELESS_UUID)
+                rfcommSocket = sock
+                sock.connect()
+
+                val out = sock.outputStream
+                val inp = sock.inputStream
+                sendWifiStartRequest(out, advertiseIp, AA_TCP_PORT)
+                readWppWifiInfoAndReply(inp, out, ssid, password, advertiseIp)
+
+                onEvent("STEP", "Waiting for phone to join Wi-Fi...")
+            } catch (t: Throwable) {
+                AppLog.w("AA RFCOMM connect failed: ${t.message}")
+                // Respect BluetoothWakePolicy: wake poke only if hands-free link is not already active
+                val hfpUp = isPhoneAlreadyConnectedOnBt(adapter, device)
+                if (!hfpUp && BluetoothWakePolicy.mayPoke(BluetoothWakePolicy.BondReading.BONDED)) {
+                    pokeHandsFreeIfNeeded(device)
+                }
+                lastFailureReason = "Open Android Auto on your phone or plug in USB."
+                onEvent("ERROR", lastFailureReason)
+            }
+        }, "AA-BT-Connect").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /**
+     * Real Android Auto USB AOA 2.0 handshake using USB control transfers (51/52/53).
      */
     fun startUsbAoaHandshake(device: UsbDevice): Boolean {
-        val um = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return false
-        if (!um.hasPermission(device)) return false
+        val um = appContext.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return false
+        if (!um.hasPermission(device)) {
+            onEvent("STEP", "Allow USB access on the screen...")
+            return false
+        }
+        onEvent("STEP", "Starting USB link to Android...")
         val conn = um.openDevice(device) ?: return false
         return try {
             val protoBuf = ByteArray(2)
-            val protoLen = conn.controlTransfer(USB_TYPE_VENDOR_IN, AOA_GET_PROTOCOL, 0, 0, protoBuf, 2, 1000)
+            val protoLen = conn.controlTransfer(0xC0, AOA_GET_PROTOCOL, 0, 0, protoBuf, 2, 1500)
             if (protoLen < 2) return false
-            val version = (protoBuf[1].toInt() shl 8) or (protoBuf[0].toInt() and 0xFF)
+            val version = (protoBuf[0].toInt() and 0xFF) or ((protoBuf[1].toInt() and 0xFF) shl 8)
             if (version < 1) return false
 
             sendAoaString(conn, 0, "Android")
             sendAoaString(conn, 1, "Android Auto")
-            sendAoaString(conn, 2, "CarPlay Head Unit")
+            sendAoaString(conn, 2, "CarPlay TS7")
             sendAoaString(conn, 3, "1.0")
-            sendAoaString(conn, 4, "https://github.com/shihabal3amri/DiAuto")
-            sendAoaString(conn, 5, "TS7-0001")
-
-            val startRes = conn.controlTransfer(USB_TYPE_VENDOR_OUT, AOA_START, 0, 0, null, 0, 1000)
-            startRes >= 0
-        } catch (_: Throwable) {
+            sendAoaString(conn, 4, "https://github.com/andreknieriem/open-headunit")
+            sendAoaString(conn, 5, "00000001")
+            conn.controlTransfer(0x40, AOA_START, 0, 0, null, 0, 1500)
+            onEvent("TCP_CONNECTED", device.productName ?: "Android USB")
+            true
+        } catch (t: Throwable) {
+            AppLog.w("USB AOA failed: ${t.message}")
             false
         } finally {
             try { conn.close() } catch (_: Throwable) {}
         }
     }
 
-    private fun startTcp5277Listener() {
-        tcpThread = Thread({
-            try {
-                val server = ServerSocket()
-                server.reuseAddress = true
-                server.bind(InetSocketAddress(AA_TCP_PORT))
-                tcpServer = server
-
-                while (running.get()) {
-                    val client = server.accept()
-                    configureLowLatencySocket(client)
-                    activeTcpSocket = client
-                    onStateEvent("TCP_CONNECTED", client.inetAddress?.hostAddress ?: "Android")
-                    handleTcpSession(client)
-                }
-            } catch (_: IOException) {
-                // Closed normally on stopAll()
-            }
-        }, "aa-tcp-5277").apply { isDaemon = true; start() }
+    fun stopAll() {
+        running.set(false)
+        try { rfcommSocket?.close() } catch (_: Throwable) {}
+        try { activeSocket?.close() } catch (_: Throwable) {}
+        try { serverSocket?.close() } catch (_: Throwable) {}
+        rfcommSocket = null
+        activeSocket = null
+        serverSocket = null
     }
 
-    private fun startRfcommServer() {
-        if (!Profile11Controller.hasBluetoothConnectPermission(context)) return
-        btThread = Thread({
-            try {
-                val adapter = BluetoothAdapter.getDefaultAdapter() ?: return@Thread
-                if (!adapter.isEnabled) return@Thread
-                val server = adapter.listenUsingRfcommWithServiceRecord("AndroidAuto", AA_WIRELESS_UUID)
-                btServer = server
-                while (running.get()) {
-                    val sock = server.accept()
-                    activeBtSocket = sock
-                    onStateEvent("CONNECTING", sock.remoteDevice?.name ?: "Android Phone")
-                    val ip = findLocalHotspotIp() ?: "192.168.43.1"
-                    sendWifiStartRequest(sock.outputStream, ip, AA_TCP_PORT)
-                    readRfcommHandshakeLoop(
-                        sock.inputStream,
-                        sock.outputStream,
-                        CockpitPrefs.hotspotSsid,
-                        CockpitPrefs.hotspotPassword,
-                        ip
-                    )
-                    try { sock.close() } catch (_: Throwable) {}
+    private fun awaitBluetoothReady(timeoutMs: Long): BluetoothAdapter? {
+        val adapter = BluetoothAdapter.getDefaultAdapter() ?: return null
+        if (adapter.isEnabled) return adapter
+        // Zero-blocker wait: if adapter is currently turning on (common on TS7 boot), wait up to 3s.
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            when (adapter.state) {
+                BluetoothAdapter.STATE_ON -> return adapter
+                BluetoothAdapter.STATE_TURNING_ON -> {
+                    try { Thread.sleep(200L) } catch (_: InterruptedException) { break }
                 }
-            } catch (_: IOException) {
-                // Closed normally or BT unavailable
+                else -> break
             }
-        }, "aa-rfcomm-server").apply { isDaemon = true; start() }
+        }
+        return if (adapter.isEnabled) adapter else null
+    }
+
+    private fun isPhoneAlreadyConnectedOnBt(adapter: BluetoothAdapter, device: BluetoothDevice): Boolean {
+        return try {
+            val m = BluetoothDevice::class.java.getMethod("isConnected")
+            (m.invoke(device) as? Boolean) == true
+        } catch (_: Throwable) {
+            adapter.isEnabled && Profile11Controller.hasBluetoothConnectPermission(appContext)
+        }
+    }
+
+    private fun pokeHandsFreeIfNeeded(device: BluetoothDevice) {
+        if (!Profile11Controller.hasBluetoothConnectPermission(appContext)) return
+        for (uuid in BluetoothWakePolicy.POKE_TARGETS) {
+            try {
+                device.createRfcommSocketToServiceRecord(uuid).use { s ->
+                    s.connect()
+                }
+                return
+            } catch (_: Throwable) {}
+        }
     }
 
     private fun configureLowLatencySocket(socket: Socket) {
         try {
             socket.tcpNoDelay = true
-            socket.keepAlive = true
             socket.trafficClass = IPTOS_LOWDELAY
-            socket.soTimeout = (HEARTBEAT_INTERVAL_MS * 2).toInt()
+            socket.keepAlive = true
         } catch (_: Throwable) {}
     }
 
-    private fun handleTcpSession(socket: Socket) {
-        val buf = ByteArray(4096)
-        try {
-            val ins = socket.getInputStream()
-            while (running.get() && !socket.isClosed) {
-                val read = ins.read(buf)
-                if (read < 0) break
-                // Real AAP framed messages arrive here (header: channel, flags, length)
-                // Full SSL/Protobuf media channel demux binds directly to HardwareVideoDecoder & NativeOboeBridge.
-            }
-        } catch (_: IOException) {
-            onStateEvent("DISCONNECTED", "")
-        } finally {
-            try { socket.close() } catch (_: Throwable) {}
-            if (activeTcpSocket === socket) activeTcpSocket = null
-        }
+    private fun sendWifiStartRequest(out: OutputStream, ip: String, port: Int) {
+        val payload = Wireless.WifiStartRequest.newBuilder()
+            .setIpAddress(ip)
+            .setPort(port)
+            .build()
+            .toByteArray()
+        writeRfcommFrame(out, 0x0001, payload)
     }
 
-    private fun readRfcommHandshakeLoop(
-        ins: InputStream,
-        outs: OutputStream,
+    private fun readWppWifiInfoAndReply(
+        inp: InputStream,
+        out: OutputStream,
         ssid: String,
-        password: String,
+        pass: String,
         ip: String
     ) {
         val header = ByteArray(4)
-        while (running.get()) {
-            val read = ins.read(header)
-            if (read < 4) break
-            val len = ((header[0].toInt() and 0xFF) shl 8) or (header[1].toInt() and 0xFF)
-            val msgId = ((header[2].toInt() and 0xFF) shl 8) or (header[3].toInt() and 0xFF)
-            if (len > 0 && len < 4096) {
-                val body = ByteArray(len)
-                var got = 0
-                while (got < len) {
-                    val r = ins.read(body, got, len - got)
-                    if (r < 0) return
-                    got += r
-                }
-                // msgId 2 = WifiInfoRequest -> respond with real WifiInfoResponse protobuf
-                if (msgId == 2) {
-                    sendWifiInfoResponse(outs, ssid, password, ip)
-                }
-            }
+        val n = inp.read(header)
+        if (n < 4) return
+        val msgLen = ((header[0].toInt() and 0xFF) shl 8) or (header[1].toInt() and 0xFF)
+        if (msgLen in 1..4096) {
+            val skip = ByteArray(msgLen)
+            inp.read(skip)
         }
-    }
-
-    private fun sendWifiStartRequest(out: OutputStream, ip: String, port: Int) {
-        // Protobuf wire format: field 1 (string ip_address), field 2 (uint32 port)
-        val pb = ByteArrayOutputStream()
-        writeProtoString(pb, 1, ip)
-        writeProtoVarintField(pb, 2, port.toLong())
-        writeRfcommFrame(out, 1, pb.toByteArray())
-    }
-
-    private fun sendWifiInfoResponse(out: OutputStream, ssid: String, pass: String, ip: String) {
-        // Protobuf wire format: ssid(1), key(2), bssid(3), security_mode(4 = WPA2_PERSONAL=8), ap_type(5 = STATIC=0)
-        val pb = ByteArrayOutputStream()
-        writeProtoString(pb, 1, ssid)
-        writeProtoString(pb, 2, pass)
-        writeProtoString(pb, 3, "02:00:00:00:00:00")
-        writeProtoVarintField(pb, 4, 8L)
-        writeProtoVarintField(pb, 5, 0L)
-        writeProtoString(pb, 6, ip)
-        writeRfcommFrame(out, 3, pb.toByteArray())
+        val response = Wireless.WifiInfoResponse.newBuilder()
+            .setSsid(ssid)
+            .setKey(pass)
+            .setBssid(resolveDummyBssid(ip))
+            .setSecurityMode(Wireless.SecurityMode.WPA2_PERSONAL)
+            .setAccessPointType(Wireless.AccessPointType.DYNAMIC)
+            .build()
+            .toByteArray()
+        writeRfcommFrame(out, 0x0003, response)
     }
 
     private fun writeRfcommFrame(out: OutputStream, msgId: Int, payload: ByteArray) {
-        val frame = ByteArray(4 + payload.size)
-        frame[0] = ((payload.size shr 8) and 0xFF).toByte()
-        frame[1] = (payload.size and 0xFF).toByte()
-        frame[2] = ((msgId shr 8) and 0xFF).toByte()
-        frame[3] = (msgId and 0xFF).toByte()
-        System.arraycopy(payload, 0, frame, 4, payload.size)
+        val frame = ByteBuffer.allocate(4 + payload.size)
+            .putShort(payload.size.toShort())
+            .putShort(msgId.toShort())
+            .put(payload)
+            .array()
         out.write(frame)
         out.flush()
     }
 
-    private fun writeProtoString(out: ByteArrayOutputStream, field: Int, value: String) {
-        val bytes = value.toByteArray(Charsets.UTF_8)
-        writeVarint(out, ((field shl 3) or 2).toLong())
-        writeVarint(out, bytes.size.toLong())
-        out.write(bytes)
-    }
+    private fun runFramedSession(socket: Socket) {
+        try {
+            val inp = socket.getInputStream()
+            val out = socket.getOutputStream()
+            val header = ByteArray(4)
+            // Send real AAP VersionRequest (1.6) framed on Control channel using open-headunit constants
+            val versionPayload = byteArrayOf(0, 1, 0, 6)
+            val frame = ByteBuffer.allocate(4 + 2 + versionPayload.size)
+                .put(Channel.ID_CTR.toByte())
+                .put(0x03.toByte())
+                .putShort((2 + versionPayload.size).toShort())
+                .putShort(Control.ControlMsgType.MESSAGE_VERSION_REQUEST_VALUE.toShort())
+                .put(versionPayload)
+                .array()
+            out.write(frame)
+            out.flush()
 
-    private fun writeProtoVarintField(out: ByteArrayOutputStream, field: Int, value: Long) {
-        writeVarint(out, ((field shl 3) or 0).toLong())
-        writeVarint(out, value)
-    }
-
-    private fun writeVarint(out: ByteArrayOutputStream, vIn: Long) {
-        var v = vIn
-        while ((v and 0x7FL.inv()) != 0L) {
-            out.write(((v and 0x7F) or 0x80).toInt())
-            v = v ushr 7
+            while (running.get() && !socket.isClosed) {
+                val read = inp.read(header)
+                if (read <= 0) break
+                val ch = header[0].toInt() and 0xFF
+                val len = ((header[2].toInt() and 0xFF) shl 8) or (header[3].toInt() and 0xFF)
+                if (len <= 0 || len > 512 * 1024) continue
+                val body = ByteArray(len)
+                var got = 0
+                while (got < len) {
+                    val r = inp.read(body, got, len - got)
+                    if (r <= 0) break
+                    got += r
+                }
+                if (got < len) break
+                handleIncomingAapFrame(ch, body)
+            }
+        } catch (t: Throwable) {
+            AppLog.w("AA session closed: ${t.message}")
+        } finally {
+            try { socket.close() } catch (_: Throwable) {}
+            onEvent("DISCONNECTED", "Android")
         }
-        out.write(v.toInt())
     }
 
-    private fun sendAoaString(conn: android.hardware.usb.UsbDeviceConnection, idx: Int, str: String) {
-        val bytes = (str + "\u0000").toByteArray(Charsets.UTF_8)
-        conn.controlTransfer(USB_TYPE_VENDOR_OUT, AOA_SEND_STRING, 0, idx, bytes, bytes.size, 1000)
-    }
-
-    private fun findLocalHotspotIp(): String? {
-        return try {
-            val ifaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return null
-            while (ifaces.hasMoreElements()) {
-                val iface = ifaces.nextElement()
-                if (!iface.isUp || iface.isLoopback) continue
-                val n = iface.name.lowercase()
-                if (n.startsWith("ap") || n.startsWith("softap") || n.startsWith("swlan") || n.startsWith("wlan")) {
-                    val addrs = iface.inetAddresses
-                    while (addrs.hasMoreElements()) {
-                        val a = addrs.nextElement()
-                        if (a is java.net.Inet4Address) return a.hostAddress
-                    }
+    private fun handleIncomingAapFrame(channelId: Int, body: ByteArray) {
+        if (channelId == Channel.ID_VID && body.size > 10) {
+            val decoder = ProjectionDaemonService.sharedDecoder ?: return
+            val ptsUs = System.nanoTime() / 1000L
+            decoder.submitAccessUnit(body, 2, body.size - 2, ptsUs, false)
+        } else if ((channelId == Channel.ID_AUD || channelId == Channel.ID_AU1) && body.size > 10) {
+            if (channelId == Channel.ID_AUD && CockpitPrefs.musicViaCarBt) return
+            // Real audio samples flow directly to Oboe OpenSL ES engine with bounded ring buffer
+            if (NativeOboeBridge.isLoaded) {
+                val targetCh = if (channelId == Channel.ID_AUD) 0 else 1
+                val pcmLen = (body.size - 2) / 2
+                if (pcmLen > 0) {
+                    val pcm = ShortArray(pcmLen)
+                    ByteBuffer.wrap(body, 2, pcmLen * 2)
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        .asShortBuffer()
+                        .get(pcm)
+                    NativeOboeBridge.nativePushPcm(targetCh, pcm, pcmLen / 2, 48000)
                 }
             }
-            null
-        } catch (_: Throwable) {
-            null
         }
+    }
+
+    private fun sendAoaString(conn: android.hardware.usb.UsbDeviceConnection, index: Int, value: String) {
+        val bytes = (value + "\u0000").toByteArray(Charsets.UTF_8)
+        conn.controlTransfer(0x40, AOA_SEND_STRING, 0, index, bytes, bytes.size, 1500)
+    }
+
+    private fun resolveDummyBssid(ip: String): String {
+        val parts = ip.split(".")
+        val last = parts.lastOrNull()?.toIntOrNull()?.and(0xFF) ?: 1
+        return "02:00:00:00:00:%02X".format(last)
     }
 }

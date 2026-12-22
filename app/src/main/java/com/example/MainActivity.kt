@@ -19,8 +19,11 @@ import android.widget.TextView
 import android.widget.Toast
 
 /**
- * Clean, driver-friendly two-column Home screen (pure XML/Views, zero Compose, zero jargon).
- * Starts the invisible background service automatically when Auto-Connect on Startup is ON.
+ * Clean English DiPlay-style two-column Home screen (pure XML/Views, zero Compose, zero jargon).
+ *
+ * - First launch automatically opens [SetupWizardActivity] until Steps 1-2 are complete.
+ * - Shows live step feedback while connecting ("Finding iPhone over Bluetooth..." etc.)
+ *   and a plain-English 1-line reason + Fix button whenever something blocks connection.
  */
 class MainActivity : Activity() {
 
@@ -32,6 +35,8 @@ class MainActivity : Activity() {
     }
 
     private lateinit var tvStatus: TextView
+    private lateinit var tvDetail: TextView
+    private lateinit var btnFix: Button
     private lateinit var tvFooter: TextView
     private lateinit var btnConnectNow: Button
 
@@ -39,25 +44,39 @@ class MainActivity : Activity() {
     private val statusRefresh = object : Runnable {
         override fun run() {
             updateConnectionStatus()
-            handler.postDelayed(this, 1000L)
+            handler.postDelayed(this, 800L)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         CockpitPrefs.init(this)
+
+        // Show Guided 1 -> 2 -> 3 Setup Wizard until completed once (auto-hides forever after)
+        if (!CockpitPrefs.setupCompleted) {
+            startActivity(Intent(this, SetupWizardActivity::class.java))
+            finish()
+            return
+        }
+
         setContentView(R.layout.activity_main)
 
         tvStatus = findViewById(R.id.tv_connection_status)
+        tvDetail = findViewById(R.id.tv_status_detail)
+        btnFix = findViewById(R.id.btn_fix_blocker)
         tvFooter = findViewById(R.id.tv_home_footer)
         btnConnectNow = findViewById(R.id.btn_connect_now)
 
-        // Start background discovery silently (never holds audio focus while idle)
+        // Start silent background auto-connect service (never holds audio focus while idle)
         if (CockpitPrefs.bootAutoStart && !ProjectionDaemonService.isRunning) {
             ProjectionDaemonService.start(this)
         }
 
         btnConnectNow.setOnClickListener {
+            if (ProjectionDaemonService.status == ProjectionDaemonService.Status.CONNECTED) {
+                startActivity(Intent(this, ProjectionActivity::class.java))
+                return@setOnClickListener
+            }
             if (!ensureBtPermission(REQ_BT_CONNECT)) return@setOnClickListener
             ProjectionDaemonService.connectNow(this)
             updateConnectionStatus()
@@ -88,8 +107,8 @@ class MainActivity : Activity() {
         }
 
         findViewById<View>(R.id.btn_quick_hotspot).setOnClickListener {
-            if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION), REQ_HOTSPOT_PERM)
+            if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION), REQ_HOTSPOT_PERM)
                 return@setOnClickListener
             }
             openHotspotSettings()
@@ -102,6 +121,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (!CockpitPrefs.setupCompleted) return
         updateConnectionStatus()
         handler.post(statusRefresh)
     }
@@ -124,14 +144,16 @@ class MainActivity : Activity() {
     }
 
     private fun updateConnectionStatus() {
+        val detail = ProjectionDaemonService.statusDetail
+        val fixKind = ProjectionDaemonService.lastFixKind
+
         when (ProjectionDaemonService.status) {
             ProjectionDaemonService.Status.CONNECTED -> {
                 tvStatus.text = getString(R.string.status_connected)
                 tvStatus.setTextColor(getColor(R.color.accent_aa))
+                tvDetail.visibility = View.GONE
+                btnFix.visibility = View.GONE
                 btnConnectNow.text = "Open Screen"
-                btnConnectNow.setOnClickListener {
-                    startActivity(Intent(this, ProjectionActivity::class.java))
-                }
                 val phone = ProjectionDaemonService.activePhoneName
                 tvFooter.text = if (phone.isNotBlank()) "Connected to $phone" else "Connected"
             }
@@ -139,35 +161,66 @@ class MainActivity : Activity() {
                 val phone = ProjectionDaemonService.activePhoneName.ifBlank { "phone" }
                 tvStatus.text = "Connecting to $phone..."
                 tvStatus.setTextColor(getColor(R.color.accent_carplay))
+                tvDetail.text = detail
+                tvDetail.visibility = if (detail.isNotBlank() && detail != "Ready") View.VISIBLE else View.GONE
+                btnFix.visibility = View.GONE
                 btnConnectNow.text = getString(R.string.btn_connect_now)
-                btnConnectNow.setOnClickListener {
-                    if (ensureBtPermission(REQ_BT_CONNECT)) {
-                        ProjectionDaemonService.connectNow(this)
-                    }
-                }
                 tvFooter.text = "Please keep your phone unlocked"
             }
             ProjectionDaemonService.Status.IDLE -> {
-                tvStatus.text = getString(R.string.status_not_connected)
+                tvStatus.text = "Ready"
                 tvStatus.setTextColor(getColor(R.color.text_primary))
+                val showDetail = detail.isNotBlank() && detail != "Ready"
+                tvDetail.text = detail
+                tvDetail.visibility = if (showDetail) View.VISIBLE else View.GONE
+                bindFixButton(fixKind)
                 btnConnectNow.text = getString(R.string.btn_connect_now)
-                btnConnectNow.setOnClickListener {
-                    if (ensureBtPermission(REQ_BT_CONNECT)) {
-                        ProjectionDaemonService.connectNow(this)
-                    }
-                }
+                val autoTxt = if (CockpitPrefs.bootAutoStart) "Auto-connect is ON" else "Auto-connect is OFF"
                 tvFooter.text = if (CockpitPrefs.lastPhoneName.isNotBlank()) {
-                    "Last phone: ${CockpitPrefs.lastPhoneName}"
+                    "${CockpitPrefs.lastPhoneName} · $autoTxt"
                 } else {
-                    getString(R.string.home_footer_default)
+                    autoTxt
                 }
             }
         }
     }
 
+    private fun bindFixButton(fixKind: ProjectionDaemonService.FixKind) {
+        if (fixKind == ProjectionDaemonService.FixKind.NONE) {
+            btnFix.visibility = View.GONE
+            return
+        }
+        btnFix.visibility = View.VISIBLE
+        when (fixKind) {
+            ProjectionDaemonService.FixKind.GRANT_PERMISSION -> {
+                btnFix.text = "Grant Permission"
+                btnFix.setOnClickListener { ensureBtPermission(REQ_BT_CONNECT) }
+            }
+            ProjectionDaemonService.FixKind.ENABLE_BT -> {
+                btnFix.text = "Turn On Bluetooth"
+                btnFix.setOnClickListener { openSystemScreen(Settings.ACTION_BLUETOOTH_SETTINGS) }
+            }
+            ProjectionDaemonService.FixKind.PAIR_PHONE -> {
+                btnFix.text = "Pair Phone"
+                btnFix.setOnClickListener { openSystemScreen(Settings.ACTION_BLUETOOTH_SETTINGS) }
+            }
+            ProjectionDaemonService.FixKind.ENABLE_HOTSPOT -> {
+                btnFix.text = "Open Hotspot"
+                btnFix.setOnClickListener { openHotspotSettings() }
+            }
+            ProjectionDaemonService.FixKind.IMPORT_KEY -> {
+                btnFix.text = "Add CarPlay Key"
+                btnFix.setOnClickListener {
+                    startActivity(Intent(this, SetupWizardActivity::class.java))
+                }
+            }
+            ProjectionDaemonService.FixKind.NONE -> Unit
+        }
+    }
+
     private fun handleUsbConnectTap() {
         val um = getSystemService(USB_SERVICE) as? UsbManager
-        val devs = try { um?.deviceList?.values?.toList() ?: emptyList() } catch (_: Throwable) { emptyList() }
+        val devs = try { um?.deviceList?.values?.toList().orEmpty() } catch (_: Throwable) { emptyList() }
         if (devs.isEmpty()) {
             Toast.makeText(this, "Plug your iPhone or Android into the USB port", Toast.LENGTH_SHORT).show()
             return
@@ -187,7 +240,7 @@ class MainActivity : Activity() {
             openSystemScreen(Settings.ACTION_BLUETOOTH_SETTINGS)
             return
         }
-        val paired = try { adapter.bondedDevices?.toList() ?: emptyList() } catch (_: Throwable) { emptyList() }
+        val paired = try { adapter.bondedDevices?.toList().orEmpty() } catch (_: Throwable) { emptyList() }
         if (paired.isEmpty()) {
             AlertDialog.Builder(this)
                 .setTitle("No Paired Phones")
