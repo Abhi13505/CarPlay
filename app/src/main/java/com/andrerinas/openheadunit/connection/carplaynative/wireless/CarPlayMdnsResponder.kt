@@ -1,11 +1,13 @@
 package com.andrerinas.openheadunit.connection.carplaynative.wireless
 
 import com.andrerinas.openheadunit.utils.AppLog
+import com.example.CarPlayHandshakeLog
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.MulticastSocket
@@ -15,14 +17,19 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Pure-Kotlin mDNS / Bonjour responder for Wireless CarPlay (`_airplay._tcp.local`, UDP 5353, 224.0.0.251).
+ * Pure-Kotlin mDNS / Bonjour responder for Wireless CarPlay (UDP 5353, 224.0.0.251 / ff02::fb).
  *
- * Advertises the head unit's AirPlay receiver (PTR + SRV + TXT + A) over the active Wi-Fi/AP IPv4 interface,
- * answers incoming mDNS queries, and parses `_carplay-ctrl._tcp.local` announcements sent by the iPhone.
+ * - Explicitly binds multicast join & egress to the active hotspot / Wi-Fi Direct interface
+ *   (`p2p0`, `ap0`, `wlan1`, `softap0` — NEVER `wlan0` when a P2P/hotspot interface is active).
+ * - Advertises BOTH `_airplay._tcp.local` AND `_carplay-ctrl._tcp.local` with PTR + SRV + TXT,
+ *   including BOTH IPv4 `A` AND IPv6 link-local `AAAA` (`fe80::...`) records matching the RTSP port
+ *   and device ID / MAC used in Bluetooth iAP2.
  */
 class CarPlayMdnsResponder(
     private val config: Config,
     private val bindAddress: Inet4Address,
+    private val interfaceName: String? = null,
+    private val ipv6LinkLocal: Inet6Address? = null,
     private val onPhoneService: (PhoneService) -> Unit = {},
 ) : Closeable {
 
@@ -47,12 +54,20 @@ class CarPlayMdnsResponder(
 
     val serviceType: String = SERVICE_TYPE
     val instanceName: String
+    val ctrlInstanceName: String
     val hostName: String
+
+    @Volatile var boundInterfaceName: String = interfaceName.orEmpty()
+        private set
+    @Volatile var advertisedIpv6: Inet6Address? = ipv6LinkLocal
+        private set
 
     private val running = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
     private var socket: MulticastSocket? = null
     private var thread: Thread? = null
+    private var targetIface: NetworkInterface? = null
+    private val reannounceFlag = AtomicBoolean(false)
 
     private var seenInstance: String? = null
     private var seenHost: String? = null
@@ -64,6 +79,7 @@ class CarPlayMdnsResponder(
     init {
         val cleanName = config.displayName.replace('.', ' ').trim().take(60).ifEmpty { "CarPlay" }
         instanceName = "$cleanName.$SERVICE_TYPE"
+        ctrlInstanceName = "$cleanName.$CARPLAY_CTRL_TYPE"
         val cleanMac = config.deviceIdMac.replace(":", "").replace("-", "").uppercase(Locale.ROOT)
         hostName = "OHU-$cleanMac.local"
     }
@@ -71,9 +87,16 @@ class CarPlayMdnsResponder(
     @Throws(IOException::class)
     fun start() {
         check(!closed.get() && running.compareAndSet(false, true)) { "CarPlayMdnsResponder is single use" }
-        val iface = runCatching { NetworkInterface.getByInetAddress(bindAddress) }.getOrNull()
+        val iface = resolveTargetInterface()
+        targetIface = iface
+        boundInterfaceName = iface?.name ?: (interfaceName ?: "unknown")
+        if (advertisedIpv6 == null && iface != null) {
+            advertisedIpv6 = findLinkLocalIpv6(iface)
+        }
+
         val sock = MulticastSocket(null).apply {
             reuseAddress = true
+            runCatching { broadcast = true }
             bind(InetSocketAddress(MDNS_PORT))
             soTimeout = RECV_TIMEOUT_MS
             timeToLive = 255
@@ -82,11 +105,26 @@ class CarPlayMdnsResponder(
             if (iface != null) {
                 sock.networkInterface = iface
                 sock.joinGroup(InetSocketAddress(MDNS_GROUP, MDNS_PORT), iface)
+                CarPlayHandshakeLog.record(
+                    "mDNS joined 224.0.0.251:5353 on ${iface.name} (IPv4=${bindAddress.hostAddress}, IPv6=${shortIpv6(advertisedIpv6)}, port=${config.airPlayPort}, id=${config.deviceIdMac})"
+                )
             } else {
                 sock.joinGroup(MDNS_GROUP)
+                CarPlayHandshakeLog.record(
+                    "mDNS joined default interface (WARN: no matching hotspot/p2p iface for ${bindAddress.hostAddress})"
+                )
+            }
+            // Best-effort IPv6 multicast group join on dual-stack sockets (never fatal on API 27).
+            if (iface != null && advertisedIpv6 != null) {
+                runCatching {
+                    sock.joinGroup(InetSocketAddress(MDNS_GROUP_V6, MDNS_PORT), iface)
+                    CarPlayHandshakeLog.record("mDNS also joined ff02::fb:5353 on ${iface.name}")
+                }
             }
         } catch (e: Exception) {
-            AppLog.w("CarPlayWireless: mDNS joinGroup failed on ${iface?.name ?: "default"} (${e.message})")
+            val msg = "mDNS joinGroup failed on ${iface?.name ?: "default"} (${e.javaClass.simpleName}: ${e.message})"
+            AppLog.w("CarPlayWireless: $msg")
+            CarPlayHandshakeLog.record(msg)
         }
         socket = sock
         thread = Thread({ runLoop(sock) }, "carplay-mdns").apply { isDaemon = true; start() }
@@ -101,6 +139,20 @@ class CarPlayMdnsResponder(
         seenAddress = null
     }
 
+    /** Immediately blasts a fresh mDNS announcement burst on the bound interface. */
+    fun reannounceNow() {
+        reannounceFlag.set(true)
+        val sock = socket ?: return
+        if (!running.get() || closed.get()) return
+        Thread({
+            val announce = buildAnnouncement(ttlSeconds = DEFAULT_TTL)
+            sendPacket(sock, announce)
+            CarPlayHandshakeLog.record(
+                "mDNS re-announced _airplay & _carplay-ctrl on ${boundInterfaceName.ifBlank { "iface" }} (v4=${bindAddress.hostAddress}, v6=${shortIpv6(advertisedIpv6)}, port=${config.airPlayPort})"
+            )
+        }, "carplay-mdns-reannounce").apply { isDaemon = true; start() }
+    }
+
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         running.set(false)
@@ -112,25 +164,54 @@ class CarPlayMdnsResponder(
         }
         thread?.let { if (it !== Thread.currentThread()) runCatching { it.join(1000) } }
         thread = null
+        CarPlayHandshakeLog.record("mDNS stopped ($boundInterfaceName)")
     }
+
+    private fun resolveTargetInterface(): NetworkInterface? {
+        val all = runCatching { NetworkInterface.getNetworkInterfaces()?.toList() }.getOrNull().orEmpty()
+        // 1. Explicit interface name if requested and NOT wlan0
+        val req = interfaceName?.trim().orEmpty()
+        if (req.isNotEmpty() && !req.equals("wlan0", ignoreCase = true)) {
+            all.firstOrNull { it.name.equals(req, ignoreCase = true) && isUsable(it) }?.let { return it }
+        }
+        // 2. Interface owning bindAddress (preferring p2p0/ap0/wlan1/softap0, never wlan0 if alternative exists)
+        val byAddr = runCatching { NetworkInterface.getByInetAddress(bindAddress) }.getOrNull()
+        if (byAddr != null && !byAddr.name.equals("wlan0", ignoreCase = true)) {
+            return byAddr
+        }
+        // 3. Scan priority hotspot / P2P interfaces explicitly (NEVER wlan0)
+        for (prefix in PREFERRED_IFACE_PREFIXES) {
+            val match = all.firstOrNull {
+                val n = it.name.lowercase(Locale.ROOT)
+                n != "wlan0" && isUsable(it) && (n == prefix || n.startsWith(prefix))
+            }
+            if (match != null) return match
+        }
+        // 4. Last resort if nothing else matched
+        return byAddr
+    }
+
+    private fun isUsable(iface: NetworkInterface): Boolean =
+        runCatching { iface.isUp && !iface.isLoopback }.getOrDefault(false)
 
     private fun runLoop(sock: MulticastSocket) {
         val announce = buildAnnouncement(ttlSeconds = DEFAULT_TTL)
-        val phoneQuery = buildPtrQuery("_carplay-ctrl._tcp.local")
+        val phoneQuery = buildPtrQuery(CARPLAY_CTRL_TYPE)
         sendPacket(sock, announce)
         sendPacket(sock, phoneQuery)
         var lastAnnounceMs = System.currentTimeMillis()
         var lastQueryMs = lastAnnounceMs
-        var initialBurst = 2
+        var initialBurst = 4
         val buf = ByteArray(4096)
         val packet = DatagramPacket(buf, buf.size)
         while (running.get()) {
             val now = System.currentTimeMillis()
+            val forced = reannounceFlag.compareAndSet(true, false)
             val interval = if (initialBurst > 0) 1000L else ANNOUNCE_INTERVAL_MS
-            if (now - lastAnnounceMs >= interval) {
+            if (forced || now - lastAnnounceMs >= interval) {
                 sendPacket(sock, announce)
                 lastAnnounceMs = now
-                if (initialBurst > 0) initialBurst--
+                if (!forced && initialBurst > 0) initialBurst--
             }
             if (discoveredPhone == null && now - lastQueryMs >= 3_000L) {
                 sendPacket(sock, phoneQuery)
@@ -159,7 +240,8 @@ class CarPlayMdnsResponder(
             parsePhoneRecords(data)
             return false
         }
-        if (matchesOurQuery(data)) {
+        val matched = matchesOurQuery(data)
+        if (matched) {
             if (sock != null) {
                 sendPacket(sock, cachedAnnouncement ?: buildAnnouncement(ttlSeconds = DEFAULT_TTL))
             }
@@ -168,31 +250,43 @@ class CarPlayMdnsResponder(
         return false
     }
 
-    /** Builds the mDNS response packet advertising PTR + SRV + TXT + A for this AirPlay receiver. */
+    /**
+     * Builds the mDNS response packet advertising:
+     * - PTR _airplay._tcp.local -> <instance>._airplay._tcp.local
+     * - PTR _carplay-ctrl._tcp.local -> <ctrlInstance>._carplay-ctrl._tcp.local
+     * - SRV + TXT for both services (exact RTSP port + deviceid/MAC + pk + pi)
+     * - A <hostName> -> IPv4 (e.g. 192.168.49.1)
+     * - AAAA <hostName> -> IPv6 link-local (fe80::..., 16 bytes) when available
+     */
     internal fun buildAnnouncement(ttlSeconds: Int = DEFAULT_TTL): ByteArray {
-        val out = ByteArrayOutputStream(512)
-        // Header: ID=0, Flags=0x8400 (QR=1, AA=1), QDCOUNT=0, ANCOUNT=1, NSCOUNT=0, ARCOUNT=3
+        val v6 = advertisedIpv6
+        val v6Bytes = v6?.address?.takeIf { it.size == 16 }
+        val additionalCount = 5 + if (v6Bytes != null) 1 else 0
+
+        val out = ByteArrayOutputStream(1024)
+        // Header: ID=0, Flags=0x8400 (QR=1, AA=1), QDCOUNT=0, ANCOUNT=2, NSCOUNT=0, ARCOUNT=additionalCount
         writeU16(out, 0)
         writeU16(out, 0x8400)
         writeU16(out, 0)
-        writeU16(out, 1)
+        writeU16(out, 2)
         writeU16(out, 0)
-        writeU16(out, 3)
+        writeU16(out, additionalCount)
 
         // Answer 1: PTR _airplay._tcp.local -> <instance>._airplay._tcp.local
         val instanceWire = encodeName(instanceName)
         writeRecord(out, SERVICE_TYPE, TYPE_PTR, cacheFlush = false, ttlSeconds = ttlSeconds, rdata = instanceWire)
 
-        // Additional 1: SRV <instance> -> port + <hostName>
+        // Answer 2: PTR _carplay-ctrl._tcp.local -> <ctrlInstance>._carplay-ctrl._tcp.local
+        val ctrlInstanceWire = encodeName(ctrlInstanceName)
+        writeRecord(out, CARPLAY_CTRL_TYPE, TYPE_PTR, cacheFlush = false, ttlSeconds = ttlSeconds, rdata = ctrlInstanceWire)
+
         val srvData = ByteArrayOutputStream().apply {
             writeU16(this, 0) // priority
             writeU16(this, 0) // weight
             writeU16(this, config.airPlayPort)
             write(encodeName(hostName))
         }.toByteArray()
-        writeRecord(out, instanceName, TYPE_SRV, cacheFlush = true, ttlSeconds = ttlSeconds, rdata = srvData)
 
-        // Additional 2: TXT <instance>
         val txtEntries = buildList {
             add("deviceid=${config.deviceIdMac}")
             add("features=${config.features}")
@@ -211,10 +305,22 @@ class CarPlayMdnsResponder(
                 write(bytes, 0, len)
             }
         }.toByteArray()
+
+        // Additional 1 & 2: SRV + TXT for _airplay._tcp.local
+        writeRecord(out, instanceName, TYPE_SRV, cacheFlush = true, ttlSeconds = ttlSeconds, rdata = srvData)
         writeRecord(out, instanceName, TYPE_TXT, cacheFlush = true, ttlSeconds = ttlSeconds, rdata = txtData)
 
-        // Additional 3: A <hostName> -> bindAddress
+        // Additional 3 & 4: SRV + TXT for _carplay-ctrl._tcp.local
+        writeRecord(out, ctrlInstanceName, TYPE_SRV, cacheFlush = true, ttlSeconds = ttlSeconds, rdata = srvData)
+        writeRecord(out, ctrlInstanceName, TYPE_TXT, cacheFlush = true, ttlSeconds = ttlSeconds, rdata = txtData)
+
+        // Additional 5: A <hostName> -> IPv4 bindAddress
         writeRecord(out, hostName, TYPE_A, cacheFlush = true, ttlSeconds = ttlSeconds, rdata = bindAddress.address)
+
+        // Additional 6: AAAA <hostName> -> IPv6 link-local (fe80::...)
+        if (v6Bytes != null) {
+            writeRecord(out, hostName, TYPE_AAAA, cacheFlush = true, ttlSeconds = ttlSeconds, rdata = v6Bytes)
+        }
 
         return out.toByteArray()
     }
@@ -228,7 +334,9 @@ class CarPlayMdnsResponder(
             if (nextPos < 0 || nextPos + 4 > data.size) return false
             pos = nextPos + 4
             if (name.equals(SERVICE_TYPE, ignoreCase = true) ||
+                name.equals(CARPLAY_CTRL_TYPE, ignoreCase = true) ||
                 name.equals(instanceName, ignoreCase = true) ||
+                name.equals(ctrlInstanceName, ignoreCase = true) ||
                 name.equals(hostName, ignoreCase = true) ||
                 name.equals(DNS_SD_SERVICES, ignoreCase = true)
             ) {
@@ -260,7 +368,9 @@ class CarPlayMdnsResponder(
             val rdLen = readU16(data, afterName + 8)
             val rdataStart = afterName + 10
             if (rdataStart + rdLen > data.size) return
-            if (rrType == TYPE_SRV && rdLen >= 6 && rrName.endsWith(CARPLAY_CTRL_SUFFIX, ignoreCase = true)) {
+            if (rrType == TYPE_SRV && rdLen >= 6 && rrName.endsWith(CARPLAY_CTRL_SUFFIX, ignoreCase = true) &&
+                !rrName.equals(ctrlInstanceName, ignoreCase = true)
+            ) {
                 val port = readU16(data, rdataStart + 4)
                 val (targetHost, _) = decodeName(data, rdataStart + 6)
                 seenInstance = rrName
@@ -268,6 +378,11 @@ class CarPlayMdnsResponder(
                 seenPort = port
             } else if (rrType == TYPE_A && rdLen == 4) {
                 aRecords[rrName.lowercase(Locale.ROOT)] = InetAddress.getByAddress(data.copyOfRange(rdataStart, rdataStart + 4))
+            } else if (rrType == TYPE_AAAA && rdLen == 16) {
+                val key = rrName.lowercase(Locale.ROOT)
+                if (!aRecords.containsKey(key)) {
+                    aRecords[key] = InetAddress.getByAddress(data.copyOfRange(rdataStart, rdataStart + 16))
+                }
             }
             pos = rdataStart + rdLen
         }
@@ -277,7 +392,9 @@ class CarPlayMdnsResponder(
         if (discoveredPhone == null && seenPort > 0) {
             val found = PhoneService(seenInstance ?: "", host, seenPort, addr)
             discoveredPhone = found
-            AppLog.i("CarPlayWireless: mDNS discovered ${found.instanceName} at ${addr.hostAddress}:${found.port}")
+            val msg = "mDNS discovered ${found.instanceName} at ${addr.hostAddress}:${found.port}"
+            AppLog.i("CarPlayWireless: $msg")
+            CarPlayHandshakeLog.record(msg)
             onPhoneService(found)
         }
     }
@@ -298,29 +415,50 @@ class CarPlayMdnsResponder(
 
     private fun sendPacket(sock: MulticastSocket, bytes: ByteArray) {
         try {
+            targetIface?.let { runCatching { sock.networkInterface = it } }
             sock.send(DatagramPacket(bytes, bytes.size, InetSocketAddress(MDNS_GROUP, MDNS_PORT)))
         } catch (e: Exception) {
-            if (running.get()) AppLog.w("CarPlayWireless: mDNS send failed (${e.message})")
+            if (running.get()) {
+                val msg = "mDNS send failed on $boundInterfaceName (${e.message})"
+                AppLog.w("CarPlayWireless: $msg")
+                CarPlayHandshakeLog.record(msg)
+            }
         }
     }
 
     companion object {
         const val SERVICE_TYPE = "_airplay._tcp.local"
+        const val CARPLAY_CTRL_TYPE = "_carplay-ctrl._tcp.local"
         private const val DNS_SD_SERVICES = "_services._dns-sd._udp.local"
         private const val CARPLAY_CTRL_SUFFIX = "._carplay-ctrl._tcp.local"
         private const val MDNS_PORT = 5353
         private const val DEFAULT_TTL = 120
         private const val RECV_TIMEOUT_MS = 500
-        private const val ANNOUNCE_INTERVAL_MS = 10_000L
+        private const val ANNOUNCE_INTERVAL_MS = 5_000L
 
         private const val TYPE_A = 1
         private const val TYPE_PTR = 12
         private const val TYPE_TXT = 16
+        private const val TYPE_AAAA = 28
         private const val TYPE_SRV = 33
         private const val CLASS_IN = 1
         private const val CLASS_CACHE_FLUSH = 0x8001
 
+        private val PREFERRED_IFACE_PREFIXES = listOf("p2p", "ap", "softap", "swlan", "wlan1", "eth0.3")
         private val MDNS_GROUP: InetAddress = InetAddress.getByName("224.0.0.251")
+        private val MDNS_GROUP_V6: InetAddress = InetAddress.getByName("ff02::fb")
+
+        fun findLinkLocalIpv6(iface: NetworkInterface?): Inet6Address? {
+            iface ?: return null
+            return runCatching {
+                iface.inetAddresses.toList()
+                    .filterIsInstance<Inet6Address>()
+                    .firstOrNull { it.isLinkLocalAddress && !it.isLoopbackAddress }
+            }.getOrNull()
+        }
+
+        private fun shortIpv6(addr: Inet6Address?): String =
+            addr?.hostAddress?.substringBefore('%') ?: "none"
 
         internal fun encodeName(name: String): ByteArray {
             val out = ByteArrayOutputStream()

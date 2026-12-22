@@ -71,7 +71,7 @@ object HardwareProbe {
         "autokit", "headunit", "diplay", "diauto", "mcu", "carlink"
     )
 
-    private val HOTSPOT_IFACE_PRIORITY = arrayOf("ap0", "softap0", "swlan0", "wlan0", "rndis0", "usb0")
+    private val HOTSPOT_IFACE_PRIORITY = arrayOf("p2p0", "ap0", "wlan1", "softap0", "swlan0", "wlan0", "rndis0", "usb0")
 
     fun capture(context: Context): Snapshot {
         val audioHal = probeAudioHal(context)
@@ -114,6 +114,7 @@ object HardwareProbe {
             appendLine("Hotspot IF  : $activeHotspotIface · 5GHz Supported: ${softAp.is5GhzSupported}")
             appendLine("SoftAP Tier : ${softAp.summary}")
             appendLine("BT Prof 11  : ${p11.detail}")
+            appendLine(authStatus)
         }.trimEnd()
 
         val left = buildString {
@@ -207,6 +208,9 @@ object HardwareProbe {
             appendLine(left)
             appendLine()
             appendLine(right)
+            appendLine()
+            appendLine("[CARPLAY HANDSHAKE LOG (LAST 100 EVENTS)]")
+            appendLine(CarPlayHandshakeLog.dump())
         }
 
         val apActive = SoftApHelper.isSoftApActive(context)
@@ -444,15 +448,8 @@ object HardwareProbe {
         return "${cores} cores · $mhz · ${gov ?: "?"} · $tempC"
     }
 
-    private fun probeAuthAssets(context: Context): String {
-        val configured = BuildConfig.DIPLAY_AUTH_ASSETS_DIR
-        val privateDir = File(context.filesDir, "diplay_auth")
-        return when {
-            configured.isNotBlank() -> "Configured (BuildConfig)"
-            privateDir.exists() && (privateDir.listFiles()?.isNotEmpty() == true) -> "Present (app files)"
-            else -> "Not configured"
-        }
-    }
+    private fun probeAuthAssets(context: Context): String =
+        com.andrerinas.openheadunit.connection.carplaynative.CarPlayIdentityStore.statusLine(context)
 
     private fun readFirstLine(path: String): String? = try {
         val f = File(path)

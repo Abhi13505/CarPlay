@@ -171,38 +171,23 @@ object CarPlayIdentityFile {
     fun storable(context: Context): Boolean = storable(Build.VERSION.SDK_INT, backupAllowed(context))
 
     /** Where CarPlay keeps its private keys: out of backup at API 21, the files folder below it. */
-    fun privateDir(context: Context): File =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) context.noBackupFilesDir else context.filesDir
+    fun privateDir(context: Context): File = CarPlayIdentityStore.basePrivateDir(context)
 
-    private fun dir(context: Context): File = File(privateDir(context), "carplay")
+    fun certificateFile(context: Context): File = CarPlayIdentityStore.certificateFile(context)
 
-    fun certificateFile(context: Context): File = File(dir(context), "certificate.p7b")
-
-    fun keyFile(context: Context): File = File(dir(context), "identity.pk8")
+    fun keyFile(context: Context): File = CarPlayIdentityStore.keyFile(context)
 
     /** False when the key could reach a backup, where nothing is written. */
-    fun save(context: Context, identity: CarPlayIdentityImport.Result.Ok, sdk: Int = Build.VERSION.SDK_INT, backupAllowed: Boolean = backupAllowed(context)): Boolean {
-        if (!storable(sdk, backupAllowed)) return false
-        dir(context).mkdirs()
-        certificateFile(context).writeBytes(identity.certificate)
-        // PKCS#8 DER is what a Java private key encodes to.
-        keyFile(context).writeBytes(identity.key.encoded)
-        return true
-    }
+    fun save(context: Context, identity: CarPlayIdentityImport.Result.Ok, sdk: Int = Build.VERSION.SDK_INT, backupAllowed: Boolean = backupAllowed(context)): Boolean =
+        CarPlayIdentityStore.saveImported(context, identity, sdk, backupAllowed)
 
-    /** Both files exist: a stat, no parse. */
+    /** Both files exist and parse validly via the unified identity store. */
     fun present(context: Context, sdk: Int = Build.VERSION.SDK_INT, backupAllowed: Boolean = backupAllowed(context)): Boolean =
-        storable(sdk, backupAllowed) && certificateFile(context).isFile && keyFile(context).isFile
+        CarPlayIdentityStore.present(context, sdk, backupAllowed)
 
     /** The signer for the stored files, or null when a file is missing or no longer valid. */
-    fun signer(context: Context, base64: (String) -> ByteArray, sdk: Int = Build.VERSION.SDK_INT, backupAllowed: Boolean = backupAllowed(context)): FileSigner? {
-        if (!storable(sdk, backupAllowed)) return null
-        val cert = certificateFile(context)
-        val key = keyFile(context)
-        if (!cert.isFile || !key.isFile) return null
-        val ok = CarPlayIdentityImport.parse(cert.readBytes(), key.readBytes(), base64) as? CarPlayIdentityImport.Result.Ok
-        return ok?.let { FileSigner(it.certificate, it.key) }
-    }
+    fun signer(context: Context, base64: (String) -> ByteArray, sdk: Int = Build.VERSION.SDK_INT, backupAllowed: Boolean = backupAllowed(context)): FileSigner? =
+        CarPlayIdentityStore.signer(context, base64, sdk, backupAllowed)
 
     fun isValid(context: Context, base64: (String) -> ByteArray, sdk: Int = Build.VERSION.SDK_INT, backupAllowed: Boolean = backupAllowed(context)): Boolean =
         signer(context, base64, sdk, backupAllowed) != null

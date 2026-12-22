@@ -81,6 +81,11 @@ class ProjectionDaemonService : Service() {
             private set
 
         @Volatile var sharedDecoder: HardwareVideoDecoder? = null
+        @Volatile private var activeInstance: ProjectionDaemonService? = null
+
+        fun notifySurfaceReady(width: Int, height: Int) {
+            activeInstance?.cpTransport?.onSurfaceReady(width, height)
+        }
 
         fun start(context: Context) = sendAction(context, ACTION_START)
         fun stop(context: Context) {
@@ -173,6 +178,7 @@ class ProjectionDaemonService : Service() {
         CockpitPrefs.init(this)
         ensureNotificationChannel()
         startForeground(NOTIF_ID, buildNotification(getString(R.string.daemon_notif_idle)))
+        activeInstance = this
         isRunning = true
         statusDetail = "Ready"
         lastFixKind = FixKind.NONE
@@ -260,6 +266,7 @@ class ProjectionDaemonService : Service() {
         unregisterReceivers()
         sharedDecoder?.release()
         sharedDecoder = null
+        if (activeInstance === this) activeInstance = null
         isRunning = false
         super.onDestroy()
     }
@@ -369,14 +376,20 @@ class ProjectionDaemonService : Service() {
         lastFixKind = FixKind.NONE
 
         val isApple = looksLikeAppleDevice(device)
-        activeOs = if (isApple) "IPHONE" else "ANDROID"
-        if (isApple) {
-            statusDetail = "Finding iPhone over Bluetooth..."
+        val hasAaUuid = try {
+            device.uuids?.any { it.uuid == AndroidAutoTransport.AA_WIRELESS_UUID } == true
+        } catch (_: Throwable) { false }
+        activeOs = if (isApple) "IPHONE" else if (hasAaUuid) "ANDROID" else "IPHONE"
+        if (isApple || !hasAaUuid) {
+            statusDetail = "1/4 Connecting to iPhone..."
             updateNotification(statusDetail)
-            cpTransport.startListeners()
-        } else {
-            statusDetail = "Finding Android phone over Bluetooth..."
-            updateNotification(statusDetail)
+            cpTransport.connectNow()
+        }
+        if (!isApple) {
+            if (hasAaUuid) {
+                statusDetail = "Finding Android phone over Bluetooth..."
+                updateNotification(statusDetail)
+            }
             val hotspot = HotspotInterfaceSelector.findHotspotInterface(this)
             val ip = hotspot?.ipv4?.hostAddress
             aaTransport.connectWirelessPhone(device, CockpitPrefs.hotspotSsid, CockpitPrefs.hotspotPassword, ip)
@@ -384,11 +397,21 @@ class ProjectionDaemonService : Service() {
     }
 
     private fun looksLikeAppleDevice(device: BluetoothDevice): Boolean {
+        val proven = com.andrerinas.openheadunit.connection.carplaynative.wireless.CarPlayWirelessManager.knownPhoneMacs(this)
+        if (proven.any { it.equals(device.address, ignoreCase = true) }) return true
         val name = try { device.name.orEmpty().lowercase() } catch (_: Throwable) { "" }
         if (name.contains("iphone") || name.contains("apple") || name.contains("ipad")) return true
         val uuids: Array<ParcelUuid>? = try { device.uuids } catch (_: Throwable) { null }
-        if (uuids != null && uuids.any { it.uuid == AndroidAutoTransport.AA_WIRELESS_UUID }) {
-            return false
+        if (uuids != null) {
+            if (uuids.any {
+                    it.uuid == com.andrerinas.openheadunit.connection.carplaynative.wireless.CarPlayBluetoothIap2.UUID_IAP2_DEVICE ||
+                    it.uuid == com.andrerinas.openheadunit.connection.carplaynative.wireless.CarPlayBluetoothIap2.UUID_CARPLAY_SERVICE
+                }) {
+                return true
+            }
+            if (uuids.any { it.uuid == AndroidAutoTransport.AA_WIRELESS_UUID }) {
+                return false
+            }
         }
         return false
     }
@@ -437,8 +460,11 @@ class ProjectionDaemonService : Service() {
                 updateNotification(detail)
             }
             "LISTENING" -> {
-                if (status == Status.CONNECTING && activeOs == "IPHONE") {
-                    statusDetail = "Waiting for iPhone on $detail..."
+                if (status == Status.CONNECTING && activeOs == "IPHONE" &&
+                    !statusDetail.startsWith("1/") && !statusDetail.startsWith("2/") &&
+                    !statusDetail.startsWith("3/") && !statusDetail.startsWith("4/")
+                ) {
+                    statusDetail = "2/4 Wi-Fi link active ($detail)"
                 }
             }
             "BLOCKED_KEY" -> {

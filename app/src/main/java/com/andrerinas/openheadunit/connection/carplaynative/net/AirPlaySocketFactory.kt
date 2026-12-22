@@ -96,7 +96,10 @@ interface AirPlayUdpEndpoint : Closeable {
 class JvmAirPlaySocketFactory(override val localAddress: InetAddress) : AirPlaySocketFactory {
 
     override fun bindTcp(port: Int, backlog: Int): AirPlayTcpListener {
-        val server = ServerSocket(port, backlog, localAddress)
+        val server = ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress(localAddress, port), backlog)
+        }
         return object : AirPlayTcpListener {
             override val localPort: Int get() = server.localPort
             override fun accept(): AirPlayTcpStream = JvmTcpStream(server.accept())
@@ -106,6 +109,7 @@ class JvmAirPlaySocketFactory(override val localAddress: InetAddress) : AirPlayS
 
     override fun bindUdp(port: Int, receiveBufferBytes: Int): AirPlayUdpEndpoint {
         val socket = DatagramSocket(null).apply {
+            reuseAddress = true
             bind(InetSocketAddress(localAddress, port))
             if (receiveBufferBytes > 0) runCatching { receiveBufferSize = receiveBufferBytes }
         }

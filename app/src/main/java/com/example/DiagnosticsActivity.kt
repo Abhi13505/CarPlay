@@ -33,6 +33,7 @@ class DiagnosticsActivity : Activity() {
     private lateinit var tvLeft: TextView
     private lateinit var tvRight: TextView
     private lateinit var tvAudioLive: TextView
+    private lateinit var tvHandshakeLog: TextView
     private lateinit var audioBench: ThreeChannelAudioBench
 
     private var lastFullReport = ""
@@ -53,6 +54,7 @@ class DiagnosticsActivity : Activity() {
                 "(Ch1=${s.ch1TargetMs}/Ch23=${s.ch23TargetMs}ms) · underruns=${s.underruns} · " +
                 "drift=${s.driftPpm} ppm · duck=${String.format("%.2f", s.duckFactor)} · " +
                 "focus=${if (s.focusHeld) "HELD" else "NONE"}\n${s.note}$extra"
+            tvHandshakeLog.text = "CarPlay Handshake Log (last 100 events)\n" + CarPlayHandshakeLog.dump()
             handler.postDelayed(this, 500L)
         }
     }
@@ -67,6 +69,7 @@ class DiagnosticsActivity : Activity() {
         tvLeft = findViewById(R.id.tv_diag_col_left)
         tvRight = findViewById(R.id.tv_diag_col_right)
         tvAudioLive = findViewById(R.id.tv_audio_live)
+        tvHandshakeLog = findViewById(R.id.tv_handshake_log)
 
         findViewById<ImageButton>(R.id.btn_diag_back).setOnClickListener { finish() }
         findViewById<Button>(R.id.btn_diag_refresh).setOnClickListener { refreshProbeAsync() }
@@ -83,6 +86,7 @@ class DiagnosticsActivity : Activity() {
         }
 
         findViewById<Button>(R.id.btn_diag_export).setOnClickListener {
+            lastFullReport = HardwareProbe.capture(this).fullReport
             saveReportToDownloadsWithPermCheck()
         }
 
@@ -114,6 +118,7 @@ class DiagnosticsActivity : Activity() {
                     tvSelfProbe.text = snap.selfProbeSummary
                     tvLeft.text = snap.leftColumn
                     tvRight.text = snap.rightColumn
+                    tvHandshakeLog.text = "CarPlay Handshake Log (last 100 events)\n" + CarPlayHandshakeLog.dump()
                     lastFullReport = snap.fullReport
                 }
             }

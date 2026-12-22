@@ -14,6 +14,7 @@ import com.andrerinas.openheadunit.connection.carplaynative.net.AirPlayTcpListen
 import com.andrerinas.openheadunit.connection.carplaynative.net.AirPlayTcpStream
 import com.andrerinas.openheadunit.connection.carplaynative.net.JvmAirPlaySocketFactory
 import com.andrerinas.openheadunit.utils.AppLog
+import com.example.CarPlayHandshakeLog
 import java.io.Closeable
 import java.io.IOException
 import java.net.InetAddress
@@ -59,6 +60,12 @@ class AirPlayServer(
 
         /** The first frame went to the decoder. */
         fun onStreaming()
+
+        /** /setup negotiated screen/audio streams (never blocks on a SurfaceView). */
+        fun onSetupComplete(peer: String) = Unit
+
+        /** An authentication or pairing step failed (/auth-setup, /pair-setup, /pair-verify, or MFi signer). */
+        fun onAuthFailed(reason: String) = Unit
 
         /** The user tapped the OEM "Return to Car" icon in CarPlay (`POST /command` with `type = "requestUI"`). */
         fun onRequestUi() = Unit
@@ -143,17 +150,20 @@ class AirPlayServer(
             }
             val text = Ipv6Text.of(peer)
             AppLog.i("CarPlayNative: AirPlay connection from $text")
+            CarPlayHandshakeLog.record("AirPlay TCP connected from $text")
             if (!listener.onControlConnectionAccepted(text)) {
                 AppLog.w("CarPlayNative: AirPlay connection from $text refused by listener")
+                CarPlayHandshakeLog.record("AirPlay TCP from $text refused by listener")
                 runCatching { socket.close() }
                 continue
             }
-            listener.onControlConnection(text)
             current?.close("replaced by a new connection", quiet = true)
             val connection = Connection(socket, peer, connectionCount.incrementAndGet())
             current = connection
             if (closed.get()) { connection.close("server closed", quiet = true); return }
+            // Start RTSP handshake thread BEFORE notifying UI so no reply ever waits on ProjectionActivity.
             connection.start()
+            listener.onControlConnection(text)
         }
     }
 
@@ -269,13 +279,28 @@ class AirPlayServer(
             if (parsed !is Rtsp.Parsed.Ok) return "an RTSP message was too large"
             plain = parsed.rest
             for (request in parsed.requests) {
-                inFlight = request.method
-                val response = try { handle(request) } catch (e: SignerException) {
-                    AppLog.w("CarPlayNative: the MFi signer failed (${e.message})")
+                val routeLabel = "${request.method} ${request.path}"
+                inFlight = routeLabel
+                val route = RtspRoutes.route(request.method, request.path, cipher != null)
+                val response = try { handle(request, route) } catch (e: SignerException) {
+                    val msg = "AirPlay auth failed: MFi signer error on $routeLabel (${e.message})"
+                    AppLog.w("CarPlayNative: $msg")
+                    CarPlayHandshakeLog.record(msg)
+                    listener.onAuthFailed("AirPlay auth failed")
                     Rtsp.Response(500)
                 } catch (e: RuntimeException) {
-                    AppLog.w("CarPlayNative: AirPlay ${request.method} failed (${e.javaClass.simpleName})")
+                    val msg = "AirPlay $routeLabel failed (${e.javaClass.simpleName}: ${e.message})"
+                    AppLog.w("CarPlayNative: $msg")
+                    CarPlayHandshakeLog.record(msg)
+                    if (route == Route.AuthSetup || route == Route.PairSetup || route == Route.PairVerify) {
+                        listener.onAuthFailed("AirPlay auth failed")
+                    }
                     Rtsp.Response(500)
+                }
+                if (route == Route.Info || route == Route.AuthSetup || route == Route.PairSetup ||
+                    route == Route.PairVerify || route == Route.Setup || route == Route.Record || route == Route.Teardown
+                ) {
+                    CarPlayHandshakeLog.record("RTSP $routeLabel -> ${response.status}")
                 }
                 val wire = Rtsp.buildResponse(request, response)
                 output.write(active?.encrypt(wire) ?: wire)
@@ -284,19 +309,27 @@ class AirPlayServer(
                 if (cipher == null) pairVerify.controlKeys?.let {
                     cipher = ControlCipher(it.readKey, it.writeKey)
                     AppLog.i("CarPlayNative: pair-verify done")
+                    CarPlayHandshakeLog.record("AirPlay pair-verify complete (encrypted control active)")
                 }
             }
             return null
         }
 
-        private fun handle(request: Rtsp.Request): Rtsp.Response = when (RtspRoutes.route(request.method, request.path, cipher != null)) {
+        private fun handle(request: Rtsp.Request, route: Route): Rtsp.Response = when (route) {
             Route.NeedsPairVerify -> Rtsp.Response(RtspRoutes.STATUS_NEEDS_PAIR_VERIFY)
             Route.PairSetup -> Rtsp.Response(headers = listOf("Content-Type" to RtspRoutes.CONTENT_PAIRING), body = pairSetup.handle(request.body))
             Route.PairVerify -> Rtsp.Response(headers = listOf("Content-Type" to RtspRoutes.CONTENT_PAIRING), body = pairVerify.handle(request.body))
             Route.AuthSetup -> {
                 val body = AuthSetup.handle(request.body, signer)
-                if (body == null) Rtsp.Response(400) else {
-                    if (authLogged.compareAndSet(false, true)) AppLog.i("CarPlayNative: auth-setup done")
+                if (body == null) {
+                    CarPlayHandshakeLog.record("AirPlay /auth-setup rejected request (400)")
+                    listener.onAuthFailed("AirPlay auth failed")
+                    Rtsp.Response(400)
+                } else {
+                    if (authLogged.compareAndSet(false, true)) {
+                        AppLog.i("CarPlayNative: auth-setup done")
+                        CarPlayHandshakeLog.record("AirPlay auth-setup complete")
+                    }
                     Rtsp.Response(headers = listOf("Content-Type" to RtspRoutes.CONTENT_OCTET), body = body)
                 }
             }
@@ -305,7 +338,10 @@ class AirPlayServer(
                 Rtsp.Response(headers = listOf("Content-Type" to RtspRoutes.CONTENT_PLIST), body = InfoPlist.encode(info))
             }
             Route.Setup -> setup(request)
-            Route.Record -> Rtsp.Response(headers = listOf("Audio-Latency" to "0"))
+            Route.Record -> {
+                CarPlayHandshakeLog.record("AirPlay /record accepted (Audio-Latency: 0)")
+                Rtsp.Response(headers = listOf("Audio-Latency" to "0"))
+            }
             Route.Teardown -> teardown(request)
             Route.Command -> {
                 val type = (decode(request.body) as? PlistValue.Dict)?.get("type")?.asText
@@ -448,6 +484,7 @@ class AirPlayServer(
                 }
             }
             setupDone = true
+            listener.onSetupComplete(Ipv6Text.of(peer))
             return SetupNegotiation.streamsResponse(entries)
         }
 

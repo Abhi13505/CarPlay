@@ -26,6 +26,9 @@ class HardwareVideoDecoder(
     private var codec: MediaCodec? = null
     private val bufferInfo = MediaCodec.BufferInfo()
     private val running = AtomicBoolean(false)
+    private val pendingLock = Any()
+    private var pendingKeyFrame: ByteArray? = null
+    private var pendingKeyPtsUs: Long = 0L
 
     @Volatile private var activeWidth = 800
     @Volatile private var activeHeight = 480
@@ -86,7 +89,7 @@ class HardwareVideoDecoder(
             }
         }
 
-        return try {
+        val started = try {
             codec = MediaCodec.createByCodecName(name).apply {
                 configure(format, surface, null, 0)
                 start()
@@ -97,19 +100,29 @@ class HardwareVideoDecoder(
             release()
             false
         }
+
+        if (started) {
+            // Flush latest buffered keyframe if phone started streaming before surfaceCreated().
+            val cached = synchronized(pendingLock) {
+                val frame = pendingKeyFrame
+                val pts = pendingKeyPtsUs
+                pendingKeyFrame = null
+                frame?.let { it to pts }
+            }
+            if (cached != null) {
+                submitAccessUnit(cached.first, 0, cached.first.size, cached.second, true)
+            }
+            onRequestKeyframe?.invoke()
+        }
+        return started
     }
 
     /**
      * Reverse-camera resume path: rebinds MediaCodec cleanly to the new Surface and
      * immediately requests an IDR keyframe from the active phone protocol engine.
      */
-    fun rebindSurface(newSurface: Surface): Boolean {
-        val ok = configureAndStart(newSurface, activeWidth, activeHeight, activeFps)
-        if (ok) {
-            onRequestKeyframe?.invoke()
-        }
-        return ok
-    }
+    fun rebindSurface(newSurface: Surface): Boolean =
+        configureAndStart(newSurface, activeWidth, activeHeight, activeFps)
 
     fun detachSurface() {
         release()
@@ -118,10 +131,23 @@ class HardwareVideoDecoder(
     /**
      * Feeds a raw H.264 NAL/access unit zero-allocation into the hardware decoder.
      * Drops stale frames if the decoder queue is busy or thermal decode latency exceeds 33 ms.
+     * When no Surface/codec is attached yet, caches only the latest keyframe (<= 512 KB) so
+     * RTSP streaming never blocks on ProjectionActivity opening.
      */
     fun submitAccessUnit(data: ByteArray, offset: Int, length: Int, ptsUs: Long, isKeyFrame: Boolean) {
-        val c = codec ?: return
-        if (!running.get() || length <= 0) return
+        if (length <= 0) return
+        val c = codec
+        if (c == null || !running.get()) {
+            if (isKeyFrame && length <= 512 * 1024) {
+                synchronized(pendingLock) {
+                    pendingKeyFrame = data.copyOfRange(offset, offset + length)
+                    pendingKeyPtsUs = ptsUs
+                }
+            } else {
+                droppedFrames++
+            }
+            return
+        }
 
         // Audio-first thermal drop: skip non-IDR frames when decode continuously exceeds 33 ms
         if (slowStreak >= 3 && !isKeyFrame) {

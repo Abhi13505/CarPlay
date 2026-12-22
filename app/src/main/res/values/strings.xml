@@ -34,7 +34,7 @@
     <string name="btn_open_hotspot">Open System Hotspot</string>
     <string name="btn_advanced_diag">Advanced Diagnostics</string>
     <string name="btn_run_codec_test">Run Video Check</string>
-    <string name="btn_export_report">Save Report to Downloads</string>
+    <string name="btn_export_report">Save Handshake Log</string>
     <string name="btn_refresh">Refresh</string>
     <string name="btn_ch1_media">Ch1 Media (260ms)</string>
     <string name="btn_ch2_nav">Ch2 Nav Duck (110ms)</string>

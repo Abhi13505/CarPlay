@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/ic_carplay_fg_1797936556302"
+        android:drawable="@drawable/carplay_logo_icon_1797944807764"
         android:gravity="center" />
 </layer-list>

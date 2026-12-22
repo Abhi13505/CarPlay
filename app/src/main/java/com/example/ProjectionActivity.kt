@@ -85,16 +85,22 @@ class ProjectionActivity : Activity(), SurfaceHolder.Callback {
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         val surface = holder.surface ?: return
+        val w = CockpitPrefs.videoWidth()
+        val h = CockpitPrefs.videoHeight()
         ProjectionDaemonService.sharedDecoder?.configureAndStart(
             surface = surface,
-            width = CockpitPrefs.videoWidth(),
-            height = CockpitPrefs.videoHeight(),
+            width = w,
+            height = h,
             fps = CockpitPrefs.fpsCap
         )
+        ProjectionDaemonService.notifySurfaceReady(w, h)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         // Hardware Composer scales SurfaceView natively — zero EGL shaders.
+        if (width > 0 && height > 0) {
+            ProjectionDaemonService.notifySurfaceReady(width, height)
+        }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {

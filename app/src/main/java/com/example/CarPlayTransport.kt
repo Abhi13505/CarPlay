@@ -7,8 +7,7 @@ import android.util.Base64
 import com.andrerinas.openheadunit.connection.carplaybox.BoxAudioSink
 import com.andrerinas.openheadunit.connection.carplaybox.BoxVideoSink
 import com.andrerinas.openheadunit.connection.carplaybox.CarPlayBoxAudioFormat
-import com.andrerinas.openheadunit.connection.carplaynative.CarPlayIdentityFile
-import com.andrerinas.openheadunit.connection.carplaynative.CarPlayIdentityImport
+import com.andrerinas.openheadunit.connection.carplaynative.CarPlayIdentityStore
 import com.andrerinas.openheadunit.connection.carplaynative.CarPlayNativeOptions
 import com.andrerinas.openheadunit.connection.carplaynative.CarPlayNativeSession
 import com.andrerinas.openheadunit.connection.carplaynative.SingleSessionBoxGate
@@ -23,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
@@ -31,13 +31,10 @@ import java.nio.ByteOrder
 
 /**
  * Real Native Apple CarPlay engine wired directly to open-headunit's:
- * - [CarPlayWirelessManager] (Bluetooth iAP2 RFCOMM + mDNS _airplay._tcp.local + AirPlay RTSP 7000)
- * - [CarPlayIdentityImport] / [CarPlayIdentityFile] (PKCS#7 cert + PKCS#8 key in noBackupFilesDir)
+ * - [CarPlayWirelessManager] (Bluetooth iAP2 RFCOMM + mDNS _airplay._tcp/_carplay-ctrl._tcp + AirPlay RTSP 7000)
+ * - [CarPlayIdentityStore] (unified P7B + PK8 store in noBackupFilesDir/offline-mfi)
  * - [AndroidIphoneUsb] / [AndroidNcm] (wired USB CDC-NCM with userspace IPv6 stack, VPN-free)
  * - [HotspotInterfaceSelector] (DiPlay Car Hotspot scanner: ap0, wlan1, softap0, swlan0, eth0.3)
- *
- * Feeds H.264 Baseline/Main video straight to zero-copy [HardwareVideoDecoder] -> SurfaceView
- * and LPCM audio to [NativeOboeBridge] (OpenSL ES, bounded 220-300ms media / 100-120ms nav-voice).
  */
 class CarPlayTransport(
     private val context: Context,
@@ -46,8 +43,10 @@ class CarPlayTransport(
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var phaseJob: Job? = null
+    private var airPlayTimeoutJob: Job? = null
     private var wirelessManager: CarPlayWirelessManager? = null
 
+    @Volatile private var airPlayReached = false
     @Volatile var lastFailureReason: String = ""
         private set
 
@@ -87,7 +86,6 @@ class CarPlayTransport(
         override fun configure(channel: Int, format: CarPlayBoxAudioFormat.Format) {
             formats[channel] = format
             if (NativeOboeBridge.isLoaded) {
-                // Skip music channel decode when offloaded to Car Bluetooth
                 val isMedia = channel == 0 || channel == 3
                 val enabled = !(isMedia && CockpitPrefs.musicViaCarBt)
                 NativeOboeBridge.nativeSetChannel(channel.coerceIn(0, 2), enabled)
@@ -96,7 +94,7 @@ class CarPlayTransport(
 
         override fun write(channel: Int, buf: ByteArray, off: Int, len: Int) {
             val fmt = formats[channel] ?: return
-            if (fmt.isAac) return // LPCM feeds Oboe directly; AAC handled by Car Bluetooth offload if enabled
+            if (fmt.isAac) return
             val isMedia = channel == 0 || channel == 3
             if (isMedia && CockpitPrefs.musicViaCarBt) return
             if (!NativeOboeBridge.isLoaded || len < 2) return
@@ -119,32 +117,135 @@ class CarPlayTransport(
         }
     }
 
-    fun hasBundledOrImportedIdentity(): Boolean {
-        if (CarPlayIdentityFile.present(appContext)) return true
-        return tryImportBundledAssets()
+    fun hasBundledOrImportedIdentity(): Boolean =
+        CarPlayIdentityStore.present(appContext)
+
+    fun onSurfaceReady(width: Int, height: Int) {
+        wirelessManager?.onSurfaceReady(width, height)
     }
 
-    /**
-     * Checks optional build-time assets under assets/carplay/ (certificate.p7b + identity.pk8)
-     * and auto-imports them into noBackupFilesDir using open-headunit's real validator.
-     */
-    fun tryImportBundledAssets(): Boolean {
-        return try {
-            val am = appContext.assets
-            val names = am.list("carplay")?.toList().orEmpty()
-            val certName = names.firstOrNull { it.endsWith(".p7b") || it.endsWith(".pem") || it.contains("cert", true) }
-            val keyName = names.firstOrNull { it.endsWith(".pk8") || it.endsWith(".key") || it.contains("key", true) }
-            if (certName == null || keyName == null) return false
-            val certBytes = am.open("carplay/$certName").use { it.readBytes() }
-            val keyBytes = am.open("carplay/$keyName").use { it.readBytes() }
-            val res = CarPlayIdentityImport.parse(certBytes, keyBytes) { Base64.decode(it, Base64.DEFAULT) }
-            if (res is CarPlayIdentityImport.Result.Ok) {
-                CarPlayIdentityFile.save(appContext, res)
-            } else {
-                false
+    private fun ensureManager(): CarPlayWirelessManager {
+        wirelessManager?.let { return it }
+        val mgr = CarPlayWirelessManager(
+            context = appContext,
+            video = videoSink,
+            audio = audioSink,
+            gate = SingleSessionBoxGate,
+            aaSessionLive = { ProjectionDaemonService.activeOs == "ANDROID" && ProjectionDaemonService.status == ProjectionDaemonService.Status.CONNECTED },
+            displaySize = { CockpitPrefs.videoWidth() to CockpitPrefs.videoHeight() },
+            densityDpi = { CockpitPrefs.densityDpi },
+            onRaiseScreen = { onEvent("RAISE_SCREEN", "iPhone") },
+            options = {
+                CarPlayNativeOptions(
+                    rightHandDrive = false,
+                    nightMode = SolarDayNightCalculator.isNightNow(),
+                    disableAudioOutput = CockpitPrefs.musicViaCarBt,
+                    fps = 30
+                )
+            },
+            link = {
+                val hotspot = HotspotInterfaceSelector.findHotspotInterface(appContext)
+                val useNamedHotspot = hotspot != null || CockpitPrefs.connectionMode == CockpitPrefs.MODE_HOTSPOT
+                val linkType = if (useNamedHotspot) CarPlayWirelessLink.NAMED_NETWORK else CarPlayWirelessLink.WIFI_DIRECT
+                CarPlayWirelessManager.LinkConfig(
+                    link = linkType,
+                    ssid = CockpitPrefs.hotspotSsid,
+                    password = CockpitPrefs.hotspotPassword
+                )
+            },
+            onStage = { stage, detail -> handleStage(stage, detail) }
+        )
+        wirelessManager = mgr
+        return mgr
+    }
+
+    private fun handleStage(stage: String, detail: String) {
+        when (stage) {
+            "BT_CONNECTED" -> {
+                airPlayReached = false
+                cancelAirPlayTimeout()
+                onEvent("STEP", "1/4 Bluetooth connected")
             }
-        } catch (_: Throwable) {
-            false
+            "WIFI_READY" -> {
+                val ipText = if (detail.isNotBlank()) " ($detail)" else ""
+                onEvent("STEP", "2/4 Wi-Fi link active$ipText")
+            }
+            "WAITING_AIRPLAY" -> {
+                airPlayReached = false
+                onEvent("STEP", "3/4 Waiting for iPhone CarPlay...")
+                startAirPlayTimeout()
+            }
+            "AIRPLAY_CONNECTED", "AIRPLAY_SETUP" -> {
+                airPlayReached = true
+                cancelAirPlayTimeout()
+                onEvent("STEP", "4/4 Starting CarPlay screen...")
+                onEvent("RAISE_SCREEN", "iPhone")
+            }
+            "AIRPLAY_AUTH_FAILED" -> {
+                cancelAirPlayTimeout()
+                lastFailureReason = "AirPlay auth failed"
+                onEvent("ERROR", lastFailureReason)
+            }
+            "STREAMING" -> {
+                airPlayReached = true
+                cancelAirPlayTimeout()
+                onEvent("RTSP_CONNECTED", "iPhone")
+            }
+        }
+    }
+
+    private fun startAirPlayTimeout() {
+        cancelAirPlayTimeout()
+        airPlayTimeoutJob = scope.launch {
+            delay(15_000L)
+            if (!airPlayReached && ProjectionDaemonService.status != ProjectionDaemonService.Status.CONNECTED) {
+                val reason = if (CarPlayHandshakeLog.lastAuthError != null) {
+                    "AirPlay auth failed"
+                } else {
+                    "iPhone joined Wi-Fi but did not reach AirPlay port 7000"
+                }
+                lastFailureReason = reason
+                CarPlayHandshakeLog.record("Step 3 timeout (15s): $reason")
+                onEvent("ERROR", reason)
+            }
+        }
+    }
+
+    private fun cancelAirPlayTimeout() {
+        airPlayTimeoutJob?.cancel()
+        airPlayTimeoutJob = null
+    }
+
+    private fun observePhase(mgr: CarPlayWirelessManager) {
+        phaseJob?.cancel()
+        phaseJob = scope.launch {
+            mgr.phase.collectLatest { phase ->
+                when (phase) {
+                    is CarPlayNativeSession.Phase.Idle -> Unit
+                    is CarPlayNativeSession.Phase.Opening,
+                    is CarPlayNativeSession.Phase.AwaitReenumeration,
+                    is CarPlayNativeSession.Phase.AwaitSecondPermission -> onEvent("STEP", "Starting CarPlay link...")
+                    is CarPlayNativeSession.Phase.Pairing,
+                    is CarPlayNativeSession.Phase.Iap2 -> onEvent("STEP", "1/4 Bluetooth connected")
+                    is CarPlayNativeSession.Phase.Authenticating -> onEvent("STEP", "1/4 Verifying iPhone...")
+                    is CarPlayNativeSession.Phase.StartSent,
+                    is CarPlayNativeSession.Phase.NetworkUp -> onEvent("STEP", "3/4 Waiting for iPhone CarPlay...")
+                    is CarPlayNativeSession.Phase.AirPlay -> {
+                        airPlayReached = true
+                        cancelAirPlayTimeout()
+                        onEvent("STEP", "4/4 Starting CarPlay screen...")
+                    }
+                    is CarPlayNativeSession.Phase.Streaming -> {
+                        airPlayReached = true
+                        cancelAirPlayTimeout()
+                        onEvent("RTSP_CONNECTED", "iPhone")
+                    }
+                    is CarPlayNativeSession.Phase.Ended -> {
+                        cancelAirPlayTimeout()
+                        onEvent("DISCONNECTED", phase.reason)
+                    }
+                }
+            }
         }
     }
 
@@ -158,62 +259,15 @@ class CarPlayTransport(
 
         val hotspot = HotspotInterfaceSelector.findHotspotInterface(appContext)
         val useNamedHotspot = hotspot != null || CockpitPrefs.connectionMode == CockpitPrefs.MODE_HOTSPOT
-        val linkType = if (useNamedHotspot) CarPlayWirelessLink.NAMED_NETWORK else CarPlayWirelessLink.WIFI_DIRECT
-
-        if (wirelessManager == null) {
-            wirelessManager = CarPlayWirelessManager(
-                context = appContext,
-                video = videoSink,
-                audio = audioSink,
-                gate = SingleSessionBoxGate,
-                aaSessionLive = { ProjectionDaemonService.activeOs == "ANDROID" && ProjectionDaemonService.status == ProjectionDaemonService.Status.CONNECTED },
-                displaySize = { CockpitPrefs.videoWidth() to CockpitPrefs.videoHeight() },
-                densityDpi = { CockpitPrefs.densityDpi },
-                onRaiseScreen = { onEvent("RAISE_SCREEN", "iPhone") },
-                options = {
-                    CarPlayNativeOptions(
-                        rightHandDrive = false,
-                        nightMode = SolarDayNightCalculator.isNightNow(),
-                        disableAudioOutput = CockpitPrefs.musicViaCarBt,
-                        fps = 30 // TS7-locked 30 FPS H.264 Baseline/Main
-                    )
-                },
-                link = {
-                    CarPlayWirelessManager.LinkConfig(
-                        link = linkType,
-                        ssid = CockpitPrefs.hotspotSsid,
-                        password = CockpitPrefs.hotspotPassword
-                    )
-                }
-            )
-        }
-
-        phaseJob?.cancel()
-        val mgr = wirelessManager ?: return
-        phaseJob = scope.launch {
-            mgr.phase.collectLatest { phase ->
-                when (phase) {
-                    is CarPlayNativeSession.Phase.Idle -> Unit
-                    is CarPlayNativeSession.Phase.Opening,
-                    is CarPlayNativeSession.Phase.AwaitReenumeration,
-                    is CarPlayNativeSession.Phase.AwaitSecondPermission -> onEvent("STEP", "Starting USB/Wi-Fi link...")
-                    is CarPlayNativeSession.Phase.Pairing,
-                    is CarPlayNativeSession.Phase.Iap2 -> onEvent("STEP", "Finding iPhone over Bluetooth...")
-                    is CarPlayNativeSession.Phase.Authenticating -> onEvent("STEP", "Verifying iPhone...")
-                    is CarPlayNativeSession.Phase.StartSent,
-                    is CarPlayNativeSession.Phase.NetworkUp,
-                    is CarPlayNativeSession.Phase.AirPlay -> onEvent("STEP", "Starting Wi-Fi link...")
-                    is CarPlayNativeSession.Phase.Streaming -> onEvent("RTSP_CONNECTED", "iPhone")
-                    is CarPlayNativeSession.Phase.Ended -> onEvent("DISCONNECTED", phase.reason)
-                }
-            }
-        }
+        val mgr = ensureManager()
+        observePhase(mgr)
 
         scope.launch {
             val started = try {
                 mgr.start()
             } catch (t: Throwable) {
                 lastFailureReason = t.message ?: "Unable to start CarPlay Wi-Fi link"
+                CarPlayHandshakeLog.record("CarPlay start exception: $lastFailureReason")
                 onEvent("ERROR", lastFailureReason)
                 false
             }
@@ -229,8 +283,45 @@ class CarPlayTransport(
     }
 
     /**
-     * Wired USB CarPlay probe using open-headunit's real VPN-free CDC-NCM policy
-     * ([IphoneUsbPolicy] / [AndroidIphoneUsb] / [AndroidNcm]).
+     * Triggered when the user taps "Connect Now" on the Home screen while idle or stuck:
+     * cleanly resets hung sockets, re-verifies p2p0/hotspot, re-announces mDNS, and reconnects.
+     */
+    fun connectNow() {
+        lastFailureReason = ""
+        airPlayReached = false
+        cancelAirPlayTimeout()
+        if (!hasBundledOrImportedIdentity()) {
+            lastFailureReason = "CarPlay key missing — add it in Setup or Settings for iPhone."
+            onEvent("BLOCKED_KEY", lastFailureReason)
+            return
+        }
+        val mgr = ensureManager()
+        observePhase(mgr)
+        onEvent("STEP", "Resetting link and checking Wi-Fi...")
+        scope.launch {
+            val ok = try {
+                mgr.forceReconnect()
+            } catch (t: Throwable) {
+                lastFailureReason = t.message ?: "Unable to reconnect CarPlay"
+                CarPlayHandshakeLog.record("Connect Now exception: $lastFailureReason")
+                onEvent("ERROR", lastFailureReason)
+                false
+            }
+            if (!ok && lastFailureReason.isBlank()) {
+                val hotspot = HotspotInterfaceSelector.findHotspotInterface(appContext)
+                if (hotspot == null && CockpitPrefs.connectionMode == CockpitPrefs.MODE_HOTSPOT) {
+                    lastFailureReason = "Turn on the car hotspot (${CockpitPrefs.hotspotSsid}) to connect iPhone wirelessly."
+                    onEvent("BLOCKED_HOTSPOT", lastFailureReason)
+                } else {
+                    lastFailureReason = "Wi-Fi Direct / Hotspot is not ready yet — tap Connect Now again."
+                    onEvent("ERROR", lastFailureReason)
+                }
+            }
+        }
+    }
+
+    /**
+     * Wired USB CarPlay probe using open-headunit's real VPN-free CDC-NCM policy.
      */
     fun startWiredUsb(device: UsbDevice): Boolean {
         if (!IphoneUsbPolicy.isIphone(device.vendorId, device.productId, device.productName)) return false
@@ -251,6 +342,7 @@ class CarPlayTransport(
     }
 
     fun stopAll() {
+        cancelAirPlayTimeout()
         phaseJob?.cancel()
         phaseJob = null
         try { wirelessManager?.stopAll() } catch (_: Throwable) {}

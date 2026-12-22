@@ -44,7 +44,8 @@ class MainActivity : Activity() {
     private val statusRefresh = object : Runnable {
         override fun run() {
             updateConnectionStatus()
-            handler.postDelayed(this, 800L)
+            val delayMs = if (ProjectionDaemonService.status == ProjectionDaemonService.Status.CONNECTING) 400L else 800L
+            handler.postDelayed(this, delayMs)
         }
     }
 
