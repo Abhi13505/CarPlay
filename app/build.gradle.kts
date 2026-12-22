@@ -16,16 +16,16 @@ android {
     applicationId = "com.custom.autolink"
     minSdk = 26
     targetSdk = 28
-    versionCode = 1
-    versionName = "0.1.0-m1"
+    versionCode = 2
+    versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
     val authAssetsDir = (project.findProperty("DIPLAY_AUTH_ASSETS_DIR") as String?) ?: ""
     buildConfigField("String", "DIPLAY_AUTH_ASSETS_DIR", "\"${authAssetsDir.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
     buildConfigField("boolean", "ENABLE_HOT_LOGS", "false")
-    buildConfigField("String", "TARGET_BOARD", "\"Topway TS7 / Quad-SL8141E (API 27)\"")
-    buildConfigField("String", "MILESTONE_LABEL", "\"Milestone 1 — Hardware Verification\"")
+    buildConfigField("String", "TARGET_BOARD", "\"Topway TS7 / Unisoc UIS8141E\"")
+    buildConfigField("String", "MILESTONE_LABEL", "\"Release\"")
 
     // Portable ABIs for Unisoc UIS8141E / Topway TS7 (32-bit) and 64-bit boards/emulators.
     ndk {

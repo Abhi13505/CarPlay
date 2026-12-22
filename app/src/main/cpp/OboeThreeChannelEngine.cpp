@@ -16,6 +16,12 @@ int64_t monotonicNowNs() {
 }
 } // namespace
 
+OboeThreeChannelEngine::OboeThreeChannelEngine() {
+    for (int i = 0; i < 3; ++i) {
+        toneOn_[i].store(false, std::memory_order_relaxed);
+    }
+}
+
 OboeThreeChannelEngine::~OboeThreeChannelEngine() {
     stop();
 }
@@ -29,11 +35,15 @@ bool OboeThreeChannelEngine::start(int32_t sampleRate, int32_t framesPerBurst, i
     const int32_t clampedMs = (mediaBufferMs >= 220 && mediaBufferMs <= 500) ? mediaBufferMs : 260;
     const int32_t safeBurst = (framesPerBurst >= 64 && framesPerBurst <= 2048) ? framesPerBurst : 256;
 
+    for (int i = 0; i < 3; ++i) {
+        rings_[i].clear();
+    }
+
     oboe::AudioStreamBuilder builder;
-    // CRITICAL API 27 TS7 RULE: Explicitly force OpenSL ES (never auto-select AAudio on Oreo).
+    // CRITICAL API 27 TS7 RULE: Explicitly force OpenSL ES (never AAudio on Android 8.1).
     builder.setAudioApi(oboe::AudioApi::OpenSLES)
            ->setDirection(oboe::Direction::Output)
-           ->setPerformanceMode(oboe::PerformanceMode::None) // Avoid FAST-mixer underruns on A7
+           ->setPerformanceMode(oboe::PerformanceMode::None) // Avoid Cortex-A7 FAST-mixer underruns
            ->setSharingMode(oboe::SharingMode::Shared)
            ->setFormat(oboe::AudioFormat::I16)
            ->setChannelCount(oboe::ChannelCount::Stereo)
@@ -47,7 +57,6 @@ bool OboeThreeChannelEngine::start(int32_t sampleRate, int32_t framesPerBurst, i
         return false;
     }
 
-    // Target 220-500 ms buffer capacity for Ch1 media stability over bursty 2.4 GHz Wi-Fi
     const int32_t targetFrames = (sampleRate_ * clampedMs) / 1000;
     stream_->setBufferSizeInFrames(targetFrames);
     bufferFrames_ = stream_->getBufferSizeInFrames();
@@ -72,10 +81,10 @@ bool OboeThreeChannelEngine::start(int32_t sampleRate, int32_t framesPerBurst, i
 
 void OboeThreeChannelEngine::stop() {
     running_.store(false, std::memory_order_release);
-    ch1Enabled_.store(false, std::memory_order_relaxed);
-    ch2Enabled_.store(false, std::memory_order_relaxed);
-    ch3Enabled_.store(false, std::memory_order_relaxed);
-
+    for (int i = 0; i < 3; ++i) {
+        toneOn_[i].store(false, std::memory_order_relaxed);
+        rings_[i].clear();
+    }
     if (stream_) {
         stream_->requestStop();
         stream_->close();
@@ -84,10 +93,50 @@ void OboeThreeChannelEngine::stop() {
     currentDuck_.store(1.0f, std::memory_order_relaxed);
 }
 
-void OboeThreeChannelEngine::setChannel(int channel, bool enabled) {
-    if (channel == 1) ch1Enabled_.store(enabled, std::memory_order_relaxed);
-    else if (channel == 2) ch2Enabled_.store(enabled, std::memory_order_relaxed);
-    else if (channel == 3) ch3Enabled_.store(enabled, std::memory_order_relaxed);
+void OboeThreeChannelEngine::setTestToneChannel(int channel, bool enabled) {
+    if (channel >= 1 && channel <= 3) {
+        toneOn_[channel - 1].store(enabled, std::memory_order_relaxed);
+    }
+}
+
+int32_t OboeThreeChannelEngine::pushPcm(int channel, const int16_t* stereoSamples, int32_t frames, int32_t srcSampleRate) {
+    if (channel < 1 || channel > 3 || !stereoSamples || frames <= 0 || srcSampleRate <= 0) {
+        return 0;
+    }
+    RingChannel& ring = rings_[channel - 1];
+    uint32_t w = ring.writeIdx.load(std::memory_order_relaxed);
+    const uint32_t r = ring.readIdx.load(std::memory_order_acquire);
+    int32_t freeFrames = RingChannel::kCapacityFrames - static_cast<int32_t>(w - r) - 1;
+    if (freeFrames <= 0) return 0;
+
+    // Lightweight linear resampler to match runtime-detected native HAL sample rate
+    const double step = static_cast<double>(srcSampleRate) / static_cast<double>(sampleRate_);
+    double pos = ring.resampleFrac;
+    int32_t pushed = 0;
+
+    while (pos < frames && pushed < freeFrames) {
+        const int32_t i0 = static_cast<int32_t>(pos);
+        const int32_t i1 = (i0 + 1 < frames) ? (i0 + 1) : i0;
+        const float frac = static_cast<float>(pos - i0);
+
+        const float l0 = stereoSamples[i0 * 2];
+        const float r0 = stereoSamples[i0 * 2 + 1];
+        const float l1 = stereoSamples[i1 * 2];
+        const float r1 = stereoSamples[i1 * 2 + 1];
+
+        const uint32_t dst = (w & RingChannel::kMask) * 2;
+        ring.data[dst] = static_cast<int16_t>(l0 + (l1 - l0) * frac);
+        ring.data[dst + 1] = static_cast<int16_t>(r0 + (r1 - r0) * frac);
+
+        ++w;
+        ++pushed;
+        pos += step;
+    }
+
+    ring.resampleFrac = pos - frames;
+    if (ring.resampleFrac < 0.0) ring.resampleFrac = 0.0;
+    ring.writeIdx.store(w, std::memory_order_release);
+    return pushed;
 }
 
 int32_t OboeThreeChannelEngine::getUnderruns() const {
@@ -102,45 +151,69 @@ oboe::DataCallbackResult OboeThreeChannelEngine::onAudioReady(
     int32_t numFrames
 ) {
     auto* out = static_cast<int16_t*>(audioData);
-    const bool c1 = ch1Enabled_.load(std::memory_order_relaxed);
-    const bool c2 = ch2Enabled_.load(std::memory_order_relaxed);
-    const bool c3 = ch3Enabled_.load(std::memory_order_relaxed);
+    const bool t1 = toneOn_[0].load(std::memory_order_relaxed);
+    const bool t2 = toneOn_[1].load(std::memory_order_relaxed);
+    const bool t3 = toneOn_[2].load(std::memory_order_relaxed);
 
-    const float targetDuck = c3 ? 0.08f : (c2 ? 0.25f : 1.0f);
-    const double inc1 = kTwoPi * 261.63 / sampleRate_;
-    const double inc2 = kTwoPi * 659.25 / sampleRate_;
-    const double inc3 = kTwoPi * 440.00 / sampleRate_;
+    const bool hasMedia = t1 || rings_[0].available() > 0;
+    const bool hasNav = t2 || rings_[1].available() > 0;
+    const bool hasVoice = t3 || rings_[2].available() > 0;
+
+    const float targetDuck = hasVoice ? 0.08f : (hasNav ? 0.25f : 1.0f);
+    const double inc[3] = {
+        kTwoPi * 261.63 / sampleRate_,
+        kTwoPi * 659.25 / sampleRate_,
+        kTwoPi * 440.00 / sampleRate_
+    };
 
     for (int32_t i = 0; i < numFrames; ++i) {
         duck_ += (targetDuck - duck_) * 0.004f;
+        float mixL = 0.0f;
+        float mixR = 0.0f;
 
-        double sample = 0.0;
-        if (c1) {
-            sample += std::sin(phase1_) * 0.22 * duck_;
-            phase1_ += inc1;
-            if (phase1_ > kTwoPi) phase1_ -= kTwoPi;
+        // Drain real PCM rings (Ch1 Media, Ch2 Nav, Ch3 Voice)
+        for (int ch = 0; ch < 3; ++ch) {
+            RingChannel& ring = rings_[ch];
+            const uint32_t r = ring.readIdx.load(std::memory_order_relaxed);
+            const uint32_t w = ring.writeIdx.load(std::memory_order_acquire);
+            if (r != w) {
+                const uint32_t src = (r & RingChannel::kMask) * 2;
+                const float gain = (ch == 0) ? duck_ : 1.0f;
+                mixL += (ring.data[src] / 32768.0f) * gain;
+                mixR += (ring.data[src + 1] / 32768.0f) * gain;
+                ring.readIdx.store(r + 1, std::memory_order_release);
+            }
         }
-        if (c2) {
+
+        // Diagnostic test tones (only when activated inside Advanced Diagnostics)
+        if (t1) {
+            const float s = static_cast<float>(std::sin(phase_[0]) * 0.22 * duck_);
+            mixL += s; mixR += s;
+            phase_[0] += inc[0];
+            if (phase_[0] > kTwoPi) phase_[0] -= kTwoPi;
+        }
+        if (t2) {
             const bool on = ((framesRendered_ + i) % (sampleRate_ / 2)) < (sampleRate_ / 3);
-            sample += std::sin(phase2_) * (on ? 0.24 : 0.02);
-            phase2_ += inc2;
-            if (phase2_ > kTwoPi) phase2_ -= kTwoPi;
+            const float s = static_cast<float>(std::sin(phase_[1]) * (on ? 0.24 : 0.02));
+            mixL += s; mixR += s;
+            phase_[1] += inc[1];
+            if (phase_[1] > kTwoPi) phase_[1] -= kTwoPi;
         }
-        if (c3) {
-            sample += std::sin(phase3_) * 0.20;
-            phase3_ += inc3;
-            if (phase3_ > kTwoPi) phase3_ -= kTwoPi;
+        if (t3) {
+            const float s = static_cast<float>(std::sin(phase_[2]) * 0.20);
+            mixL += s; mixR += s;
+            phase_[2] += inc[2];
+            if (phase_[2] > kTwoPi) phase_[2] -= kTwoPi;
         }
 
-        if (sample > 0.98) sample = 0.98;
-        else if (sample < -0.98) sample = -0.98;
+        if (mixL > 0.98f) mixL = 0.98f; else if (mixL < -0.98f) mixL = -0.98f;
+        if (mixR > 0.98f) mixR = 0.98f; else if (mixR < -0.98f) mixR = -0.98f;
 
-        const auto pcm = static_cast<int16_t>(sample * 32767.0);
-        const int32_t idx = i * 2;
-        out[idx] = pcm;
-        out[idx + 1] = pcm;
+        out[i * 2] = static_cast<int16_t>(mixL * 32767.0f);
+        out[i * 2 + 1] = static_cast<int16_t>(mixR * 32767.0f);
     }
 
+    (void)hasMedia;
     framesRendered_ += numFrames;
     currentDuck_.store(duck_, std::memory_order_relaxed);
 

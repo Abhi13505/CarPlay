@@ -5,57 +5,83 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import android.os.ParcelUuid
+import java.net.Inet4Address
+import java.net.NetworkInterface
 
 /**
- * Persistent OEM-style background projection daemon.
+ * Silent OEM-style background connection service.
  *
- * Contract guarantees enforced in Milestone 1:
- * - Started via startForegroundService() and calls startForeground() within <5s (API 26-27 rule).
- * - Strict Idle Audio Focus discipline: NEVER requests AUDIOFOCUS_GAIN in IdleWatching/Handshaking.
- * - Crash-safe Profile 11 A2DP-Sink recovery executed immediately on daemon startup and destroy.
- * - Acquires PARTIAL_WAKE_LOCK + WIFI_MODE_FULL_HIGH_PERF ONLY during active Streaming.
- * - Registers runtime ACC/Screen-Wake/ILL broadcasts (Topway sleep killer mitigation).
+ * - Calls startForeground() immediately (<5s on Android 8.0/8.1 Oreo).
+ * - NEVER requests AudioFocus while idle (car FM radio stays unmuted).
+ * - Runs real AndroidAutoTransport (RFCOMM 4de17a00 + TCP 5277 + USB AOA) and
+ *   CarPlayTransport (mDNS _airplay._tcp. + RTSP 7000 + USB 0x05AC) simultaneously.
+ * - Auto-detects iPhone vs Android without asking the user.
+ * - Honors 3-second Priority Phone window when multiple paired phones are present.
+ * - Restores hidden Bluetooth Profile 11 (A2DP_SINK) safely on disconnect/crash/destroy.
  */
 class ProjectionDaemonService : Service() {
 
-    enum class DaemonState {
-        STOPPED,
-        IDLE_WATCHING,
-        HANDSHAKING,
-        STREAMING,
-        SURFACE_DETACHED
+    enum class Status {
+        IDLE,
+        CONNECTING,
+        CONNECTED
     }
 
     companion object {
         const val ACTION_START = "com.custom.autolink.action.START_DAEMON"
         const val ACTION_STOP = "com.custom.autolink.action.STOP_DAEMON"
-        const val ACTION_FORCE_RECONNECT = "com.custom.autolink.action.FORCE_RECONNECT"
+        const val ACTION_CONNECT_NOW = "com.custom.autolink.action.CONNECT_NOW"
+        const val ACTION_CONNECT_DEVICE = "com.custom.autolink.action.CONNECT_DEVICE"
+        const val ACTION_CONNECT_USB = "com.custom.autolink.action.CONNECT_USB"
+        const val ACTION_SWITCH_PHONE = "com.custom.autolink.action.SWITCH_PHONE"
+        const val ACTION_DISCONNECT = "com.custom.autolink.action.DISCONNECT"
+        const val EXTRA_DEVICE_MAC = "extra_device_mac"
+        const val EXTRA_DEVICE_NAME = "extra_device_name"
 
-        // Default heartbeat / dead-link watchdog constants for Milestones 2-4
-        const val SOCKET_HEARTBEAT_MS = 3_000L
-        const val PRIORITY_HOLD_MS = 3_000L
-
+        private const val PRIORITY_WINDOW_MS = 3_000L
         private const val CHANNEL_ID = "carplay_daemon_channel"
         private const val NOTIF_ID = 1001
 
         @Volatile var isRunning: Boolean = false
             private set
-        @Volatile var currentState: DaemonState = DaemonState.STOPPED
+        @Volatile var status: Status = Status.IDLE
             private set
-        @Volatile var lastEventNote: String = "Daemon stopped"
+        @Volatile var activePhoneName: String = ""
+            private set
+        @Volatile var activePhoneMac: String = ""
             private set
 
-        fun start(context: Context) {
+        @Volatile var sharedDecoder: HardwareVideoDecoder? = null
+
+        fun start(context: Context) = sendAction(context, ACTION_START)
+        fun stop(context: Context) {
+            context.stopService(Intent(context, ProjectionDaemonService::class.java))
+        }
+        fun connectNow(context: Context) = sendAction(context, ACTION_CONNECT_NOW)
+        fun connectUsb(context: Context) = sendAction(context, ACTION_CONNECT_USB)
+        fun switchPhone(context: Context) = sendAction(context, ACTION_SWITCH_PHONE)
+        fun disconnect(context: Context) = sendAction(context, ACTION_DISCONNECT)
+
+        fun connectDevice(context: Context, mac: String, name: String) {
             val intent = Intent(context, ProjectionDaemonService::class.java).apply {
-                action = ACTION_START
+                action = ACTION_CONNECT_DEVICE
+                putExtra(EXTRA_DEVICE_MAC, mac)
+                putExtra(EXTRA_DEVICE_NAME, name)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -64,13 +90,9 @@ class ProjectionDaemonService : Service() {
             }
         }
 
-        fun stop(context: Context) {
-            context.stopService(Intent(context, ProjectionDaemonService::class.java))
-        }
-
-        fun forceReconnect(context: Context) {
+        private fun sendAction(context: Context, action: String) {
             val intent = Intent(context, ProjectionDaemonService::class.java).apply {
-                action = ACTION_FORCE_RECONNECT
+                this.action = action
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -80,28 +102,51 @@ class ProjectionDaemonService : Service() {
         }
     }
 
+    private val handler = Handler(Looper.getMainLooper())
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private var wakeReceiverRegistered = false
+    private var receiversRegistered = false
 
-    private val dynamicWakeReceiver = object : BroadcastReceiver() {
+    private lateinit var aaTransport: AndroidAutoTransport
+    private lateinit var cpTransport: CarPlayTransport
+    private val voiceCapture by lazy { VoiceCaptureEngine(this) }
+
+    private val pendingPriorityConnect = Runnable {
+        if (status == Status.IDLE) {
+            connectBestPairedPhone(skipMac = null)
+        }
+    }
+
+    private val systemReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val action = intent?.action ?: return
-            CockpitPrefs.hotLog("DaemonWake", "rx=$action")
             when (action) {
                 Intent.ACTION_SCREEN_ON,
                 Intent.ACTION_USER_PRESENT,
                 "com.tw.action.ACC_ON",
                 "com.syu.ms.ACC_ON" -> {
-                    currentState = DaemonState.IDLE_WATCHING
-                    lastEventNote = "Re-armed on $action (radio unmuted)"
                     Profile11Controller.restorePendingIfAny(this@ProjectionDaemonService)
+                    if (CockpitPrefs.bootAutoStart) {
+                        scheduleAutoDiscovery()
+                    }
                 }
                 Intent.ACTION_SCREEN_OFF,
                 "com.tw.action.ACC_OFF",
                 "com.syu.ms.ACC_OFF" -> {
-                    releaseSessionLocks()
-                    lastEventNote = "ACC sleep: locks released"
+                    onDisconnected()
+                }
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    @Suppress("DEPRECATION")
+                    val dev = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
+                    if (dev != null) handleUsbDevice(dev)
+                }
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    if (status != Status.IDLE) onDisconnected()
+                }
+                BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                    if (CockpitPrefs.bootAutoStart && status == Status.IDLE) {
+                        scheduleAutoDiscovery()
+                    }
                 }
             }
         }
@@ -111,20 +156,23 @@ class ProjectionDaemonService : Service() {
         super.onCreate()
         CockpitPrefs.init(this)
         ensureNotificationChannel()
-        // MUST call startForeground() immediately (<5s on Android 8.0/8.1 Oreo).
         startForeground(NOTIF_ID, buildNotification(getString(R.string.daemon_notif_idle)))
         isRunning = true
-        currentState = DaemonState.IDLE_WATCHING
-        lastEventNote = "IdleWatching · Audio Focus: None (Radio Unmuted)"
 
-        // Crash-safe Profile 11 A2DP-Sink recovery if previous run died mid-session
-        Profile11Controller.restorePendingIfAny(this) { _, msg ->
-            if (CockpitPrefs.suppressedP11Mac.isNotBlank()) {
-                lastEventNote = msg
-            }
+        aaTransport = AndroidAutoTransport(this) { ev, name ->
+            handler.post { handleTransportEvent(ev, name, "ANDROID") }
         }
+        cpTransport = CarPlayTransport(this) { ev, name ->
+            handler.post { handleTransportEvent(ev, name, "IPHONE") }
+        }
+        sharedDecoder = HardwareVideoDecoder()
 
-        registerDynamicReceivers()
+        // Crash-safe Profile 11 A2DP-Sink recovery
+        Profile11Controller.restorePendingIfAny(this)
+
+        registerReceivers()
+        aaTransport.startListeners()
+        cpTransport.startListeners()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -133,37 +181,180 @@ class ProjectionDaemonService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_FORCE_RECONNECT -> {
-                releaseSessionLocks()
-                Profile11Controller.restorePendingIfAny(this)
-                currentState = DaemonState.IDLE_WATCHING
-                lastEventNote = "Force reconnect cycle triggered (M2/M3 transports pending)"
-                updateNotification("IdleWatching — reconnect cycle triggered")
+            ACTION_DISCONNECT -> {
+                onDisconnected()
+            }
+            ACTION_CONNECT_NOW -> {
+                connectBestPairedPhone(skipMac = null)
+            }
+            ACTION_CONNECT_DEVICE -> {
+                val mac = intent.getStringExtra(EXTRA_DEVICE_MAC).orEmpty()
+                val name = intent.getStringExtra(EXTRA_DEVICE_NAME).orEmpty()
+                if (mac.isNotBlank()) connectByMac(mac, name)
+            }
+            ACTION_CONNECT_USB -> {
+                probeAndConnectUsb()
+            }
+            ACTION_SWITCH_PHONE -> {
+                val previous = activePhoneMac
+                onDisconnected()
+                connectBestPairedPhone(skipMac = previous)
             }
             else -> {
-                currentState = DaemonState.IDLE_WATCHING
-                lastEventNote = "IdleWatching · SoftAP=${if (SoftApHelper.isSoftApActive(this)) "ON" else "Standby"} · No AudioFocus"
+                if (CockpitPrefs.bootAutoStart && status == Status.IDLE) {
+                    scheduleAutoDiscovery()
+                }
             }
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
-        releaseSessionLocks()
-        unregisterDynamicReceivers()
-        Profile11Controller.restorePendingIfAny(this)
+        handler.removeCallbacksAndMessages(null)
+        onDisconnected()
+        aaTransport.stopAll()
+        cpTransport.stopAll()
+        unregisterReceivers()
+        sharedDecoder?.release()
+        sharedDecoder = null
         isRunning = false
-        currentState = DaemonState.STOPPED
-        lastEventNote = "Daemon stopped"
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun scheduleAutoDiscovery() {
+        handler.removeCallbacks(pendingPriorityConnect)
+        // 3-second priority window when multiple paired phones are present
+        handler.postDelayed(pendingPriorityConnect, PRIORITY_WINDOW_MS)
+    }
+
+    private fun connectBestPairedPhone(skipMac: String?) {
+        if (CockpitPrefs.connectionMode == CockpitPrefs.MODE_USB) {
+            probeAndConnectUsb()
+            return
+        }
+        if (!Profile11Controller.hasBluetoothConnectPermission(this)) return
+        val adapter = BluetoothAdapter.getDefaultAdapter() ?: return
+        if (!adapter.isEnabled) return
+
+        val bonded = try { adapter.bondedDevices?.toList() ?: emptyList() } catch (_: Throwable) { emptyList() }
+        if (bonded.isEmpty()) return
+
+        val candidates = if (!skipMac.isNullOrBlank() && bonded.size > 1) {
+            bonded.filterNot { it.address == skipMac }
+        } else {
+            bonded
+        }
+
+        val chosen = candidates.firstOrNull { it.address == CockpitPrefs.priorityPhoneMac }
+            ?: candidates.firstOrNull { it.address == CockpitPrefs.lastPhoneMac }
+            ?: candidates.firstOrNull()
+            ?: return
+
+        connectByMac(chosen.address, chosen.name ?: "Phone")
+    }
+
+    private fun connectByMac(mac: String, displayName: String) {
+        if (!Profile11Controller.hasBluetoothConnectPermission(this)) return
+        val adapter = BluetoothAdapter.getDefaultAdapter() ?: return
+        val device = try { adapter.getRemoteDevice(mac) } catch (_: Throwable) { return }
+
+        val label = displayName.ifBlank { device.name ?: "Phone" }
+        activePhoneMac = mac
+        activePhoneName = label
+        CockpitPrefs.setLastPhone(label, mac)
+        status = Status.CONNECTING
+        updateNotification("Connecting to $label...")
+
+        val isApple = looksLikeAppleDevice(device)
+        if (isApple) {
+            // Wireless CarPlay listens on RTSP 7000 + mDNS _airplay._tcp.
+            cpTransport.startListeners()
+        } else {
+            val ip = findLocalHotspotIp() ?: "192.168.43.1"
+            aaTransport.connectWirelessPhone(device, CockpitPrefs.hotspotSsid, CockpitPrefs.hotspotPassword, ip)
+        }
+    }
+
+    private fun looksLikeAppleDevice(device: BluetoothDevice): Boolean {
+        val name = try { device.name.orEmpty().lowercase() } catch (_: Throwable) { "" }
+        if (name.contains("iphone") || name.contains("apple") || name.contains("ipad")) return true
+        val uuids: Array<ParcelUuid>? = try { device.uuids } catch (_: Throwable) { null }
+        if (uuids != null && uuids.any { it.uuid == AndroidAutoTransport.AA_WIRELESS_UUID }) {
+            return false
+        }
+        return false
+    }
+
+    private fun probeAndConnectUsb() {
+        val um = getSystemService(Context.USB_SERVICE) as? UsbManager ?: return
+        val list = try { um.deviceList.values } catch (_: Throwable) { emptyList() }
+        val dev = list.firstOrNull() ?: return
+        handleUsbDevice(dev)
+    }
+
+    private fun handleUsbDevice(device: UsbDevice) {
+        if (device.vendorId == 0x05AC) {
+            activePhoneName = device.productName ?: "iPhone"
+            status = Status.CONNECTING
+            updateNotification("Connecting to $activePhoneName...")
+            // Wired CarPlay uses local VpnService USB NCM networking
+            cpTransport.startListeners()
+        } else {
+            activePhoneName = device.productName ?: "Android"
+            status = Status.CONNECTING
+            updateNotification("Connecting to $activePhoneName...")
+            Thread {
+                aaTransport.startUsbAoaHandshake(device)
+            }.apply { isDaemon = true; start() }
+        }
+    }
+
+    private fun handleTransportEvent(event: String, peer: String, osHint: String) {
+        when (event) {
+            "CONNECTING" -> {
+                status = Status.CONNECTING
+                if (peer.isNotBlank()) activePhoneName = peer
+                updateNotification("Connecting to ${activePhoneName.ifBlank { peer }}...")
+            }
+            "TCP_CONNECTED", "RTSP_CONNECTED" -> {
+                status = Status.CONNECTED
+                if (activePhoneName.isBlank()) activePhoneName = if (osHint == "IPHONE") "iPhone" else "Android"
+                acquireSessionLocks()
+                if (activePhoneMac.isNotBlank() && !CockpitPrefs.musicViaCarBt) {
+                    Profile11Controller.disconnectActivePhone(this, activePhoneMac) { _, _ -> }
+                }
+                updateNotification(getString(R.string.status_connected))
+                bringProjectionToFront()
+            }
+            "DISCONNECTED" -> onDisconnected()
+        }
+    }
+
+    private fun bringProjectionToFront() {
+        val intent = Intent(this, ProjectionActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        }
+        startActivity(intent)
+    }
+
+    private fun onDisconnected() {
+        releaseSessionLocks()
+        voiceCapture.stop()
+        if (activePhoneMac.isNotBlank()) {
+            Profile11Controller.restorePendingIfAny(this)
+        }
+        status = Status.IDLE
+        activePhoneName = ""
+        activePhoneMac = ""
+        updateNotification(getString(R.string.daemon_notif_idle))
+    }
+
     private fun acquireSessionLocks() {
         if (wakeLock == null) {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CarPlay:ProjectionSession")?.apply {
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CarPlay:Session")?.apply {
                 setReferenceCounted(false)
             }
         }
@@ -172,7 +363,7 @@ class ProjectionDaemonService : Service() {
         if (wifiLock == null) {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             @Suppress("DEPRECATION")
-            wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "CarPlay:WifiHighPerf")?.apply {
+            wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "CarPlay:Wifi")?.apply {
                 setReferenceCounted(false)
             }
         }
@@ -184,13 +375,36 @@ class ProjectionDaemonService : Service() {
         try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Throwable) {}
     }
 
-    private fun registerDynamicReceivers() {
-        if (wakeReceiverRegistered) return
+    private fun findLocalHotspotIp(): String? {
+        return try {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val n = iface.name.lowercase()
+                if (n.startsWith("ap") || n.startsWith("softap") || n.startsWith("swlan") || n.startsWith("wlan")) {
+                    val addrs = iface.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val a = addrs.nextElement()
+                        if (a is Inet4Address) return a.hostAddress
+                    }
+                }
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun registerReceivers() {
+        if (receiversRegistered) return
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_USER_PRESENT)
-            // Preliminary Topway ACC hooks; exact board actions will be locked after ts7_probe_report.txt
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
             addAction("com.tw.action.ACC_ON")
             addAction("com.tw.action.ACC_OFF")
             addAction("com.syu.ms.ACC_ON")
@@ -198,18 +412,18 @@ class ProjectionDaemonService : Service() {
         }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(dynamicWakeReceiver, filter, Context.RECEIVER_EXPORTED)
+                registerReceiver(systemReceiver, filter, Context.RECEIVER_EXPORTED)
             } else {
-                registerReceiver(dynamicWakeReceiver, filter)
+                registerReceiver(systemReceiver, filter)
             }
-            wakeReceiverRegistered = true
+            receiversRegistered = true
         } catch (_: Throwable) {}
     }
 
-    private fun unregisterDynamicReceivers() {
-        if (!wakeReceiverRegistered) return
-        try { unregisterReceiver(dynamicWakeReceiver) } catch (_: Throwable) {}
-        wakeReceiverRegistered = false
+    private fun unregisterReceivers() {
+        if (!receiversRegistered) return
+        try { unregisterReceiver(systemReceiver) } catch (_: Throwable) {}
+        receiversRegistered = false
     }
 
     private fun ensureNotificationChannel() {
@@ -243,7 +457,7 @@ class ProjectionDaemonService : Service() {
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.daemon_notif_title))
             .setContentText(text)
-            .setSmallIcon(R.drawable.ic_carplay_tile)
+            .setSmallIcon(R.drawable.ic_phone)
             .setContentIntent(pi)
             .setOngoing(true)
             .build()

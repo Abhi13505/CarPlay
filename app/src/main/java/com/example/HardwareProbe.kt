@@ -450,7 +450,7 @@ object HardwareProbe {
         return when {
             configured.isNotBlank() -> "Configured (BuildConfig)"
             privateDir.exists() && (privateDir.listFiles()?.isNotEmpty() == true) -> "Present (app files)"
-            else -> "Not set (M2 CarPlay hook)"
+            else -> "Not configured"
         }
     }
 

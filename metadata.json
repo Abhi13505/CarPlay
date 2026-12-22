@@ -1,6 +1,6 @@
 {
   "name": "CarPlay",
-  "description": "Ultra-lightweight XML/View Apple CarPlay and Android Auto head unit receiver tuned for Topway TS7 (Quad-SL8141E, Android 8.1, 1024x600). Milestone 1: hardware diagnostics, H.264 Baseline/Main SurfaceView probe, 3-channel audio bench, and daemon controls.",
+  "description": "Clean, zero-jargon dual Apple CarPlay and Android Auto head unit receiver for Topway TS7 (1024x600, Android 8.1) with invisible auto-connect, zero-copy H.264 video, and C++ Oboe OpenSL ES 3-channel audio.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

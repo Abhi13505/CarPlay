@@ -2,24 +2,27 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <oboe/Oboe.h>
 
 /**
- * Zero-GC C++ Oboe 3-channel audio engine tailored for Topway TS7 / Unisoc UIS8141E (API 27).
- * - Explicitly forces oboe::AudioApi::OpenSLES (never AAudio on Android 8.1).
- * - Accepts runtime-queried native sample rate & frames-per-burst from AudioManager.
- * - Uses PerformanceMode::None to avoid Cortex-A7 FAST-mixer underruns.
+ * Production lock-free C++ Oboe 3-channel audio engine for Topway TS7 / Unisoc UIS8141E (API 27).
+ * - Explicitly forces oboe::AudioApi::OpenSLES (never auto-selects AAudio on Android 8.1).
+ * - Resamples incoming PCM to runtime-detected native HAL sample rate.
  * - Zero heap allocations inside onAudioReady().
- * - Slow 8-second sliding-window drift estimator with +/-150 ppm deadband.
+ * - Channel 1 (Main Media)  : 220-300 ms target (up to 500 ms) + 8s sliding-window drift estimator.
+ * - Channel 2 (Navigation)  : 100-120 ms target + smooth software ducking of Channel 1.
+ * - Channel 3 (Voice/Calls) : 100-120 ms target + full software ducking of Channel 1.
  */
 class OboeThreeChannelEngine : public oboe::AudioStreamDataCallback {
 public:
-    OboeThreeChannelEngine() = default;
+    OboeThreeChannelEngine();
     ~OboeThreeChannelEngine() override;
 
     bool start(int32_t sampleRate, int32_t framesPerBurst, int32_t mediaBufferMs);
     void stop();
-    void setChannel(int channel, bool enabled);
+    void setTestToneChannel(int channel, bool enabled);
+    int32_t pushPcm(int channel, const int16_t* stereoSamples, int32_t frames, int32_t srcSampleRate);
 
     bool isRunning() const { return running_.load(std::memory_order_acquire); }
     int32_t getSampleRate() const { return sampleRate_; }
@@ -36,23 +39,36 @@ public:
     ) override;
 
 private:
+    struct RingChannel {
+        static constexpr int32_t kCapacityFrames = 32768; // ~680 ms @ 48 kHz (power of 2)
+        static constexpr int32_t kMask = kCapacityFrames - 1;
+        int16_t data[kCapacityFrames * 2]{};
+        std::atomic<uint32_t> writeIdx{0};
+        std::atomic<uint32_t> readIdx{0};
+        double resampleFrac = 0.0;
+
+        uint32_t available() const {
+            return writeIdx.load(std::memory_order_acquire) - readIdx.load(std::memory_order_acquire);
+        }
+
+        void clear() {
+            readIdx.store(0, std::memory_order_relaxed);
+            writeIdx.store(0, std::memory_order_relaxed);
+            resampleFrac = 0.0;
+        }
+    };
+
+    RingChannel rings_[3];
     std::shared_ptr<oboe::AudioStream> stream_;
     std::atomic<bool> running_{false};
-    std::atomic<bool> ch1Enabled_{false};
-    std::atomic<bool> ch2Enabled_{false};
-    std::atomic<bool> ch3Enabled_{false};
+    std::atomic<bool> toneOn_[3];
 
     int32_t sampleRate_ = 48000;
     int32_t bufferFrames_ = 0;
 
-    // Oscillator & smooth software ducking state (accessed only on audio callback thread)
-    double phase1_ = 0.0;
-    double phase2_ = 0.0;
-    double phase3_ = 0.0;
+    double phase_[3]{0.0, 0.0, 0.0};
     float duck_ = 1.0f;
     int64_t framesRendered_ = 0;
-
-    // Slow 8-second sliding-window drift estimator
     int64_t windowStartNs_ = 0;
     int64_t windowStartFrames_ = 0;
 

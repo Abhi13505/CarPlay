@@ -6,8 +6,7 @@ import android.util.Log
 import android.view.KeyEvent
 
 /**
- * In-memory cached SharedPreferences store for zero-allocation reads on hot paths.
- * Zero Room / DataStore coroutine overhead on Cortex-A7.
+ * In-memory cached SharedPreferences store for zero-allocation hot-path reads.
  */
 object CockpitPrefs {
     private const val PREF_NAME = "carplay_ts7_prefs"
@@ -30,11 +29,9 @@ object CockpitPrefs {
     const val THEME_ALWAYS_DARK = 1
     const val THEME_ALWAYS_LIGHT = 2
 
-    const val PRIORITY_AUTO = 0
-    const val PRIORITY_CARPLAY = 1
-    const val PRIORITY_ANDROID_AUTO = 2
+    const val DEFAULT_AP_SSID = "SWIFT"
+    const val DEFAULT_AP_PASS = "00000003"
 
-    // Compile-time hot-path log guard: logd I/O on Android 8.1 Cortex-A7 causes audio jitter.
     @JvmStatic
     fun hotLog(tag: String, msg: String) {
         if (BuildConfig.DEBUG && BuildConfig.ENABLE_HOT_LOGS) {
@@ -58,11 +55,15 @@ object CockpitPrefs {
     @Volatile var musicViaCarBt: Boolean = false
     @Volatile var profile11Suppress: Boolean = true
 
-    @Volatile var hotspotSsid: String = "SWIFT"
-    @Volatile var hotspotPassword: String = ""
+    @Volatile var hotspotSsid: String = DEFAULT_AP_SSID
+    @Volatile var hotspotPassword: String = DEFAULT_AP_PASS
     @Volatile var bootAutoStart: Boolean = true
     @Volatile var pauseWifiScan: Boolean = true
-    @Volatile var priorityMode: Int = PRIORITY_AUTO
+
+    @Volatile var lastPhoneName: String = ""
+    @Volatile var lastPhoneMac: String = ""
+    @Volatile var priorityPhoneName: String = ""
+    @Volatile var priorityPhoneMac: String = ""
 
     @Volatile var swcPlayPause: Int = KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
     @Volatile var swcNext: Int = KeyEvent.KEYCODE_MEDIA_NEXT
@@ -87,11 +88,14 @@ object CockpitPrefs {
         streamMusicOverride = sp.getBoolean("stream_music_override", true)
         musicViaCarBt = sp.getBoolean("music_via_car_bt", false)
         profile11Suppress = sp.getBoolean("p11_suppress", true)
-        hotspotSsid = sp.getString("ap_ssid", "SWIFT") ?: "SWIFT"
-        hotspotPassword = sp.getString("ap_pass", "") ?: ""
+        hotspotSsid = sp.getString("ap_ssid", DEFAULT_AP_SSID) ?: DEFAULT_AP_SSID
+        hotspotPassword = sp.getString("ap_pass", DEFAULT_AP_PASS) ?: DEFAULT_AP_PASS
         bootAutoStart = sp.getBoolean("boot_auto", true)
         pauseWifiScan = sp.getBoolean("pause_wifi_scan", true)
-        priorityMode = sp.getInt("priority_mode", PRIORITY_AUTO)
+        lastPhoneName = sp.getString("last_phone_name", "") ?: ""
+        lastPhoneMac = sp.getString("last_phone_mac", "") ?: ""
+        priorityPhoneName = sp.getString("priority_phone_name", "") ?: ""
+        priorityPhoneMac = sp.getString("priority_phone_mac", "") ?: ""
         swcPlayPause = sp.getInt("swc_play", KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
         swcNext = sp.getInt("swc_next", KeyEvent.KEYCODE_MEDIA_NEXT)
         swcPrev = sp.getInt("swc_prev", KeyEvent.KEYCODE_MEDIA_PREVIOUS)
@@ -129,26 +133,40 @@ object CockpitPrefs {
         return if (wDp >= 720 && hDp >= 440) {
             "${wDp}×${hDp} dp · Split OK"
         } else {
-            "${wDp}×${hDp} dp · Narrow (Single/Compact)"
+            "${wDp}×${hDp} dp · Compact"
         }
     }
 
     fun modeLabel(): String = when (connectionMode) {
-        MODE_HOTSPOT -> "Hotspot Only"
-        MODE_USB -> "USB Only"
-        else -> "Auto (Hotspot + USB)"
+        MODE_HOTSPOT -> "Hotspot"
+        MODE_USB -> "USB"
+        else -> "Auto"
     }
 
-    fun priorityLabel(): String = when (priorityMode) {
-        PRIORITY_CARPLAY -> "Priority: CarPlay (3s)"
-        PRIORITY_ANDROID_AUTO -> "Priority: Android Auto (3s)"
-        else -> "Priority: Auto First"
-    }
+    fun displaySizeLabel(): String = if (resolutionPreset == RES_1024x600) "Standard" else "Smooth / Low-Lag"
 
     fun dayNightLabel(): String = when (dayNightMode) {
-        THEME_ALWAYS_DARK -> "Theme: Always Dark"
-        THEME_ALWAYS_LIGHT -> "Theme: Always Light"
-        else -> "Theme: Auto Solar/ILL"
+        THEME_ALWAYS_DARK -> "Dark"
+        THEME_ALWAYS_LIGHT -> "Light"
+        else -> "Auto"
+    }
+
+    fun setLastPhone(name: String, mac: String) {
+        lastPhoneName = name
+        lastPhoneMac = mac
+        prefs?.edit()
+            ?.putString("last_phone_name", name)
+            ?.putString("last_phone_mac", mac)
+            ?.apply()
+    }
+
+    fun setPriorityPhone(name: String, mac: String) {
+        priorityPhoneName = name
+        priorityPhoneMac = mac
+        prefs?.edit()
+            ?.putString("priority_phone_name", name)
+            ?.putString("priority_phone_mac", mac)
+            ?.apply()
     }
 
     fun saveInt(key: String, value: Int) {

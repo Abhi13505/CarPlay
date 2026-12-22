@@ -30,7 +30,25 @@ Java_com_example_NativeOboeBridge_nativeSetChannel(
     jint channel,
     jboolean enabled
 ) {
-    gEngine.setChannel(channel, enabled == JNI_TRUE);
+    gEngine.setTestToneChannel(channel, enabled == JNI_TRUE);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_example_NativeOboeBridge_nativePushPcm(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jint channel,
+    jshortArray samples,
+    jint frames,
+    jint srcSampleRate
+) {
+    if (!samples || frames <= 0) return 0;
+    jboolean isCopy = JNI_FALSE;
+    jshort* ptr = env->GetShortArrayElements(samples, &isCopy);
+    if (!ptr) return 0;
+    const jint pushed = gEngine.pushPcm(channel, reinterpret_cast<const int16_t*>(ptr), frames, srcSampleRate);
+    env->ReleaseShortArrayElements(samples, ptr, JNI_ABORT);
+    return pushed;
 }
 
 JNIEXPORT jint JNICALL
