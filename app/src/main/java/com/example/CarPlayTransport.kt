@@ -204,7 +204,7 @@ class CarPlayTransport(
     private fun startAirPlayTimeout() {
         cancelAirPlayTimeout()
         airPlayTimeoutJob = scope.launch {
-            delay(15_000L)
+            delay(25_000L)
             if (!airPlayReached && ProjectionDaemonService.status != ProjectionDaemonService.Status.CONNECTED) {
                 val reason = if (CarPlayHandshakeLog.lastAuthError != null) {
                     "AirPlay auth failed"
@@ -212,7 +212,7 @@ class CarPlayTransport(
                     "iPhone joined Wi-Fi but did not reach AirPlay port 7000"
                 }
                 lastFailureReason = reason
-                CarPlayHandshakeLog.record("Step 3 timeout (15s): $reason")
+                CarPlayHandshakeLog.record("Step 3 timeout (25s): $reason")
                 onEvent("ERROR", reason)
             }
         }

@@ -2,6 +2,7 @@ package com.andrerinas.openheadunit.connection.carplaynative.wireless
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.content.Context
 import android.net.wifi.WifiManager
@@ -118,6 +119,8 @@ class CarPlayWirelessManager(
     @Volatile private var ownsP2pGroup: Boolean = false
     @Volatile private var hotspotSsid: String? = null
     @Volatile private var hotspotPassphrase: String? = null
+    @Volatile private var hotspotChannel: Int = 36
+    private val connectNowInFlight = AtomicBoolean(false)
     private var activeIap2Runner: WirelessIap2Runner? = null
     private var airPlayPort: Int = 7000
     private var sessionActive = false
@@ -425,6 +428,12 @@ class CarPlayWirelessManager(
 
     /** Clears any stale BT iAP2 handoff and refreshes mDNS discovery so an idle iPhone reconnects. */
     fun nudgeReconnect() {
+        val existingRunner = activeIap2Runner
+        if (existingRunner != null && existingRunner.isWaitingForAirPlay(clock())) {
+            AppLog.i("CarPlayWireless: nudge skipped while waiting for iPhone on Wi-Fi; re-announcing mDNS")
+            mdns?.reannounceNow()
+            return
+        }
         AppLog.i("CarPlayWireless: nudging idle reconnect")
         CarPlayHandshakeLog.record("Reconnect nudge: resetting stale iAP2 & re-announcing mDNS")
         activeIap2Runner?.stop()
@@ -454,6 +463,14 @@ class CarPlayWirelessManager(
         if (handshakeActive) {
             CarPlayHandshakeLog.record("Connect Now ignored: active AirPlay TCP/RTSP handshake or live session in progress")
             if (isLive) onRaiseScreen()
+            return true
+        }
+
+        // If iAP2 just sent StartWirelessSession recently, let the iPhone finish joining Wi-Fi instead of killing it.
+        val existingRunner = activeIap2Runner
+        if (existingRunner != null && existingRunner.isWaitingForAirPlay(clock())) {
+            CarPlayHandshakeLog.record("Connect Now: iAP2 already waiting for iPhone on Wi-Fi — re-announcing mDNS without resetting")
+            mdns?.reannounceNow()
             return true
         }
 
@@ -513,28 +530,31 @@ class CarPlayWirelessManager(
 
         onStage("WIFI_READY", wifi.ipv4.hostAddress ?: "")
 
-        // Trigger immediate BT iAP2 dial to last-known or bonded iPhone.
+        // Trigger immediate single-flight BT iAP2 dial to likely iPhones only (skip earbuds/speakers).
         val adapter = BluetoothAdapter.getDefaultAdapter()
         val bt = bluetooth
-        if (adapter != null && bt != null && runCatching { adapter.isEnabled }.getOrDefault(false)) {
+        if (adapter != null && bt != null && runCatching { adapter.isEnabled }.getOrDefault(false) &&
+            connectNowInFlight.compareAndSet(false, true)
+        ) {
             Thread({
-                val lastMac = lastPhoneMac(appContext)
-                val bonded = runCatching { adapter.bondedDevices.orEmpty() }.getOrDefault(emptySet())
-                    .sortedByDescending { dev ->
-                        val name = runCatching { dev.name }.getOrNull().orEmpty().lowercase(Locale.ROOT)
-                        when {
-                            dev.address.equals(lastMac, ignoreCase = true) -> 3
-                            "iphone" in name -> 2
-                            else -> 1
+                try {
+                    val lastMac = lastPhoneMac(appContext)
+                    val known = knownPhoneMacs(appContext)
+                    val candidates = selectApplePhoneCandidates(adapter, known, lastMac, exclusiveTarget = null)
+                    if (candidates.isEmpty()) {
+                        CarPlayHandshakeLog.record("Connect Now: no paired iPhone found — waiting for incoming BT iAP2")
+                    }
+                    for (dev in candidates) {
+                        if (!running.get() || isLive || aaSessionLive() || bt.isIap2Connected) break
+                        val label = runCatching { dev.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: dev.address
+                        CarPlayHandshakeLog.record("Connect Now: dialing BT iAP2 to $label (${dev.address})")
+                        if (bt.connectTo(dev)) {
+                            recordKnownPhone(appContext, dev.address)
+                            break
                         }
                     }
-                for (dev in bonded) {
-                    if (!running.get() || isLive || aaSessionLive()) break
-                    CarPlayHandshakeLog.record("Connect Now: dialing BT iAP2 to ${dev.name ?: dev.address}")
-                    if (bt.connectTo(dev)) {
-                        recordKnownPhone(appContext, dev.address)
-                        break
-                    }
+                } finally {
+                    connectNowInFlight.set(false)
                 }
             }, "carplay-connect-now").apply { isDaemon = true; start() }
         }
@@ -594,6 +614,7 @@ class CarPlayWirelessManager(
         }
         onStage("WIFI_READY", wifi.ipv4.hostAddress ?: "")
 
+        val peerLabel = "${device.name ?: device.address} (${device.address})"
         val runner = WirelessIap2Runner(
             stream = stream,
             signer = signer,
@@ -605,6 +626,11 @@ class CarPlayWirelessManager(
             publicKeyHex = publicKeyHex,
             airPlayPort = airPlayPort,
             wifi = wifi,
+            peerLabel = peerLabel,
+            serverStatus = {
+                val m = mdns
+                "srv=${server != null} v4=${m?.ipv4Joined == true} v6=${m?.ipv6Joined == true} nsd=${m?.nsdRegistered == true}"
+            },
             clock = clock,
             onStage = onStage,
         )
@@ -727,8 +753,9 @@ class CarPlayWirelessManager(
                 if (group != null && !group.networkName.isNullOrEmpty() && !group.passphrase.isNullOrEmpty()) {
                     hotspotSsid = group.networkName
                     hotspotPassphrase = group.passphrase
+                    hotspotChannel = readP2pGroupChannel(group)
                     found = true
-                    AppLog.i("CarPlayWireless: refreshed Wi-Fi Direct AP (ssid='${hotspotSsid}', hasPass=true)")
+                    AppLog.i("CarPlayWireless: refreshed Wi-Fi Direct AP (ssid='${hotspotSsid}', ch=$hotspotChannel, hasPass=true)")
                 }
                 latch.countDown()
             }
@@ -766,7 +793,8 @@ class CarPlayWirelessManager(
                 if (group != null && !group.networkName.isNullOrEmpty()) {
                     hotspotSsid = group.networkName
                     hotspotPassphrase = group.passphrase
-                    AppLog.i("CarPlayWireless: Wi-Fi Direct AP ready (ssid='${hotspotSsid}', hasPass=${!hotspotPassphrase.isNullOrEmpty()})")
+                    hotspotChannel = readP2pGroupChannel(group)
+                    AppLog.i("CarPlayWireless: Wi-Fi Direct AP ready (ssid='${hotspotSsid}', ch=$hotspotChannel, hasPass=${!hotspotPassphrase.isNullOrEmpty()})")
                 }
                 latch.countDown()
             }
@@ -777,8 +805,9 @@ class CarPlayWirelessManager(
                 if (existing != null && !existing.networkName.isNullOrEmpty() && !existing.passphrase.isNullOrEmpty()) {
                     hotspotSsid = existing.networkName
                     hotspotPassphrase = existing.passphrase
+                    hotspotChannel = readP2pGroupChannel(existing)
                     ownsP2pGroup = false
-                    AppLog.i("CarPlayWireless: reusing Wi-Fi Direct AP (ssid='${hotspotSsid}')")
+                    AppLog.i("CarPlayWireless: reusing Wi-Fi Direct AP (ssid='${hotspotSsid}', ch=$hotspotChannel)")
                     latch.countDown()
                 } else {
                     ownsP2pGroup = true
@@ -794,7 +823,8 @@ class CarPlayWirelessManager(
                                             if (g != null && !g.networkName.isNullOrEmpty()) {
                                                 hotspotSsid = g.networkName
                                                 hotspotPassphrase = g.passphrase
-                                                AppLog.i("CarPlayWireless: Wi-Fi Direct AP created (ssid='${hotspotSsid}', hasPass=${!hotspotPassphrase.isNullOrEmpty()})")
+                                                hotspotChannel = readP2pGroupChannel(g)
+                                                AppLog.i("CarPlayWireless: Wi-Fi Direct AP created (ssid='${hotspotSsid}', ch=$hotspotChannel, hasPass=${!hotspotPassphrase.isNullOrEmpty()})")
                                                 latch.countDown()
                                             }
                                         }
@@ -912,7 +942,15 @@ class CarPlayWirelessManager(
         val ipv4 = InetAddress.getByName(pick.ipv4) as Inet4Address
         val matchedIface = upIfaces.firstOrNull { it.name.equals(pick.interfaceName, ignoreCase = true) }
         val ipv6 = CarPlayMdnsResponder.findLinkLocalIpv6(matchedIface)
-        return WifiNetworkInfo(ipv4, ipv6, pick.interfaceName, listOf(pick.ipv4), pick.ssid, passphrase = pick.passphrase, channel = 36)
+        return WifiNetworkInfo(ipv4, ipv6, pick.interfaceName, listOf(pick.ipv4), pick.ssid, passphrase = pick.passphrase, channel = hotspotChannel)
+    }
+
+    private fun readP2pGroupChannel(group: android.net.wifi.p2p.WifiP2pGroup): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val freq = runCatching { group.frequency }.getOrDefault(0)
+            if (freq > 0) return frequencyToChannel(freq)
+        }
+        return 36
     }
 
     @SuppressLint("MissingPermission", "HardwareIds")
@@ -940,24 +978,16 @@ class CarPlayWirelessManager(
     private fun startBondedProbe(adapter: BluetoothAdapter, bt: CarPlayBluetoothIap2) {
         Thread({
             while (running.get()) {
-                if (!isLive && !aaSessionLive() && !isDeferred() && !bt.isIap2Connected && runCatching { adapter.isEnabled }.getOrDefault(false)) {
+                val runnerActive = activeIap2Runner?.isStopped == false
+                if (!isLive && !aaSessionLive() && !isDeferred() && !bt.isIap2Connected && !bt.isDialing && !runnerActive &&
+                    runCatching { adapter.isEnabled }.getOrDefault(false)
+                ) {
                     val exclusiveTarget = targetPhoneMac?.takeIf { clock() < targetPhoneUntilMs }
                     val lastPhone = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_LAST_PHONE_BT, null)
-                    val bonded = runCatching { adapter.bondedDevices.orEmpty() }.getOrDefault(emptySet())
-                        .let { all ->
-                            if (exclusiveTarget != null) all.filter { it.address.equals(exclusiveTarget, ignoreCase = true) }
-                            else all
-                        }
-                        .sortedByDescending { dev ->
-                            val name = runCatching { dev.name }.getOrNull().orEmpty().lowercase(Locale.ROOT)
-                            when {
-                                dev.address.equals(lastPhone, ignoreCase = true) -> 3
-                                "iphone" in name -> 2
-                                else -> 1
-                            }
-                        }
-                    for (dev in bonded) {
-                        if (!running.get() || isLive || aaSessionLive() || isDeferred() || bt.isIap2Connected) break
+                    val known = knownPhoneMacs(appContext)
+                    val candidates = selectApplePhoneCandidates(adapter, known, lastPhone, exclusiveTarget)
+                    for (dev in candidates) {
+                        if (!running.get() || isLive || aaSessionLive() || isDeferred() || bt.isIap2Connected || activeIap2Runner?.isStopped == false) break
                         if (bt.connectTo(dev)) {
                             recordKnownPhone(appContext, dev.address)
                             break
@@ -971,6 +1001,56 @@ class CarPlayWirelessManager(
                 }
             }
         }, "carplay-bt-probe").apply { isDaemon = true; start() }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun selectApplePhoneCandidates(
+        adapter: BluetoothAdapter,
+        knownMacs: Set<String>,
+        lastPhoneMac: String?,
+        exclusiveTarget: String?,
+    ): List<BluetoothDevice> {
+        val all = runCatching { adapter.bondedDevices.orEmpty() }.getOrDefault(emptySet())
+        val scoped = if (exclusiveTarget != null) {
+            all.filter { it.address.equals(exclusiveTarget, ignoreCase = true) }
+        } else {
+            all.filter { isLikelyApplePhone(it, knownMacs, lastPhoneMac) }
+        }
+        return scoped.sortedByDescending { dev ->
+            val name = runCatching { dev.name }.getOrNull().orEmpty().lowercase(Locale.ROOT)
+            when {
+                dev.address.equals(lastPhoneMac, ignoreCase = true) -> 4
+                knownMacs.any { it.equals(dev.address, ignoreCase = true) } -> 3
+                "iphone" in name || "ipad" in name -> 2
+                else -> 1
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun isLikelyApplePhone(
+        device: BluetoothDevice,
+        knownMacs: Set<String>,
+        lastPhoneMac: String?,
+    ): Boolean {
+        val uuids = runCatching { device.uuids?.map { it.uuid }.orEmpty() }.getOrDefault(emptyList())
+        if (CarPlayBluetoothIap2.UUID_IAP2_DEVICE in uuids || CarPlayBluetoothIap2.UUID_CARPLAY_SERVICE in uuids) {
+            return true
+        }
+        val name = runCatching { device.name }.getOrNull().orEmpty().lowercase(Locale.ROOT)
+        if ("iphone" in name || "ipad" in name || "apple" in name) return true
+        val majorClass = runCatching { device.bluetoothClass?.majorDeviceClass }.getOrNull()
+        if (majorClass == BluetoothClass.Device.Major.AUDIO_VIDEO ||
+            majorClass == BluetoothClass.Device.Major.PERIPHERAL ||
+            majorClass == BluetoothClass.Device.Major.WEARABLE ||
+            majorClass == BluetoothClass.Device.Major.HEALTH
+        ) {
+            return false
+        }
+        val mac = device.address.orEmpty()
+        if (mac.equals(lastPhoneMac, ignoreCase = true)) return true
+        if (knownMacs.any { it.equals(mac, ignoreCase = true) }) return true
+        return majorClass == BluetoothClass.Device.Major.PHONE
     }
 
     private fun acquireMulticastLock() {
@@ -1010,6 +1090,8 @@ class CarPlayWirelessManager(
         private val publicKeyHex: String,
         private val airPlayPort: Int,
         private val wifi: WifiNetworkInfo,
+        private val peerLabel: String,
+        private val serverStatus: () -> String,
         private val clock: () -> Long,
         private val onStage: (stage: String, detail: String) -> Unit = { _, _ -> },
     ) {
@@ -1020,7 +1102,14 @@ class CarPlayWirelessManager(
         private var omitted: Set<Int> = emptySet()
         private var retriedIdentify = false
         private var wifiInfoSent = 0
-        private var startSent = false
+        private var lastWifiInfoSentMs = 0L
+        @Volatile private var startSent = false
+        @Volatile private var lastStartSentMs = 0L
+
+        val isStopped: Boolean get() = stopped.get()
+
+        fun isWaitingForAirPlay(nowMs: Long): Boolean =
+            !stopped.get() && startSent && (nowMs - lastStartSentMs) < 12_000L
 
         fun start() {
             thread = Thread({ run() }, "carplay-bt-iap2-ctrl").apply { isDaemon = true; start() }
@@ -1101,17 +1190,17 @@ class CarPlayWirelessManager(
                     sendFrame(Iap2Messages.response(sig))
                 }
                 Iap2Messages.AUTHENTICATION_SUCCEEDED -> {
-                    AppLog.i("CarPlayWireless: BT iAP2 authentication succeeded")
-                    CarPlayHandshakeLog.record("BT iAP2 authentication succeeded")
+                    AppLog.i("CarPlayWireless: BT iAP2 authentication succeeded ($peerLabel)")
+                    CarPlayHandshakeLog.record("BT iAP2 authentication succeeded ($peerLabel)")
                 }
                 Iap2Messages.AUTHENTICATION_FAILED -> {
-                    AppLog.w("CarPlayWireless: BT iAP2 authentication failed")
-                    CarPlayHandshakeLog.record("BT iAP2 authentication failed")
+                    AppLog.w("CarPlayWireless: BT iAP2 authentication failed ($peerLabel)")
+                    CarPlayHandshakeLog.record("BT iAP2 authentication failed ($peerLabel)")
                     onStage("AIRPLAY_AUTH_FAILED", "CarPlay auth failed over Bluetooth")
                     stop()
                 }
                 Iap2Messages.START_IDENTIFICATION -> sendFrame(buildWirelessIdentification())
-                Iap2Messages.IDENTIFICATION_ACCEPTED -> AppLog.i("CarPlayWireless: BT iAP2 identification accepted")
+                Iap2Messages.IDENTIFICATION_ACCEPTED -> AppLog.i("CarPlayWireless: BT iAP2 identification accepted ($peerLabel)")
                 Iap2Messages.IDENTIFICATION_REJECTED -> {
                     val rej = runCatching { Iap2Messages.rejection(frame) }.getOrNull()
                     if (!retriedIdentify && rej != null && rej.messageIds.isNotEmpty() && rej.otherParams.isEmpty()) {
@@ -1120,27 +1209,24 @@ class CarPlayWirelessManager(
                         AppLog.i("CarPlayWireless: retrying BT identification without ${omitted.joinToString(",") { Iap2Messages.hexId(it) }}")
                         sendFrame(buildWirelessIdentification())
                     } else {
-                        AppLog.w("CarPlayWireless: BT iAP2 identification rejected")
+                        AppLog.w("CarPlayWireless: BT iAP2 identification rejected ($peerLabel)")
                     }
                 }
-                Iap2Messages.REQUEST_WIFI_INFORMATION -> sendWifiInformation()
+                Iap2Messages.REQUEST_WIFI_INFORMATION -> sendWifiInformation(explicit = true)
                 Iap2Messages.PHONE_TRANSPORT_INFO -> {
                     val phoneBt = Iap2Messages.phoneBluetoothAddress(frame)
                     AppLog.i("CarPlayWireless: phone BT transport info ($phoneBt)")
-                    if (wifiInfoSent < 2) {
-                        wifiInfoSent++
-                        sendWifiInformation()
-                    }
+                    sendWifiInformation(explicit = false)
                 }
                 Iap2Messages.CARPLAY_AVAILABILITY -> {
                     val wireless = runCatching { Iap2Messages.wirelessAvailable(frame) }.getOrNull()
                     AppLog.i("CarPlayWireless: CarPlay availability (wireless=$wireless)")
-                    sendStartWirelessSession(force = true)
+                    sendStartWirelessSession()
                 }
                 Iap2Messages.WIRELESS_CARPLAY_UPDATE -> {
                     val avail = runCatching { Iap2Messages.wirelessUpdateAvailable(frame) }.getOrNull()
                     AppLog.i("CarPlayWireless: WirelessCarPlayUpdate available=$avail")
-                    if (avail == true) sendStartWirelessSession(force = false)
+                    if (avail == true) sendStartWirelessSession()
                 }
             }
         }
@@ -1181,17 +1267,21 @@ class CarPlayWirelessManager(
             }
         }
 
-        private fun sendWifiInformation() {
-            AppLog.i("CarPlayWireless: sending WiFiInformation (ssid='${wifi.ssid}', ch=${wifi.channel})")
+        private fun sendWifiInformation(explicit: Boolean) {
+            val now = clock()
+            val cooldown = if (explicit) 1_500L else 3_000L
+            if (wifiInfoSent > 0 && now - lastWifiInfoSentMs < cooldown) return
+            if (!explicit && wifiInfoSent >= 1) return
+            wifiInfoSent++
+            lastWifiInfoSentMs = now
+            AppLog.i("CarPlayWireless: sending WiFiInformation to $peerLabel (ssid='${wifi.ssid}', ch=${wifi.channel})")
             CarPlayHandshakeLog.record("iAP2 sending WiFiInformation ssid='${wifi.ssid}' iface=${wifi.interfaceName} ip=${wifi.ipv4.hostAddress} ch=${wifi.channel}")
             sendFrame(Iap2Messages.wifiInformation(wifi.ssid, wifi.passphrase, wifi.channel))
         }
 
-        private var lastStartSentMs = 0L
-
-        private fun sendStartWirelessSession(force: Boolean = false) {
+        private fun sendStartWirelessSession() {
             val now = clock()
-            if (!force && startSent && now - lastStartSentMs < 2_000L) return
+            if (startSent && now - lastStartSentMs < 3_500L) return
             startSent = true
             lastStartSentMs = now
             val msg = Iap2Messages.StartWirelessSession(
@@ -1201,11 +1291,12 @@ class CarPlayWirelessManager(
                 passphrase = wifi.passphrase,
                 deviceIdentifier = deviceIdMac,
                 publicKey = publicKeyHex,
-                sourceVersion = "320.17",
+                sourceVersion = "220.68",
                 channel = wifi.channel,
             )
-            AppLog.i("CarPlayWireless: sending wireless StartSession (${wifi.addresses.joinToString(",")}:$airPlayPort, ssid='${wifi.ssid}')")
-            CarPlayHandshakeLog.record("iAP2 StartWirelessSession -> ${wifi.addresses.joinToString(",")}:$airPlayPort (ssid='${wifi.ssid}')")
+            val status = serverStatus()
+            AppLog.i("CarPlayWireless: sending wireless StartSession to $peerLabel (${wifi.addresses.joinToString(",")}:$airPlayPort, ssid='${wifi.ssid}', ch=${wifi.channel}, srcvers=220.68, $status)")
+            CarPlayHandshakeLog.record("iAP2 StartWirelessSession -> ${wifi.addresses.joinToString(",")}:$airPlayPort (ssid='${wifi.ssid}', ch=${wifi.channel}, srcvers=220.68, $status)")
             onStage("WAITING_AIRPLAY", wifi.ipv4.hostAddress ?: "")
             sendFrame(msg.frame())
         }

@@ -32,6 +32,7 @@ class CarPlayBluetoothIap2(
 
     private val running = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
+    private val dialing = AtomicBoolean(false)
     @Volatile private var iap2Server: BluetoothServerSocket? = null
     @Volatile private var carPlayServer: BluetoothServerSocket? = null
     @Volatile private var activeIap2Socket: BluetoothSocket? = null
@@ -39,6 +40,9 @@ class CarPlayBluetoothIap2(
 
     val isIap2Connected: Boolean
         get() = activeIap2Socket?.isConnected == true
+
+    val isDialing: Boolean
+        get() = dialing.get()
 
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
@@ -69,19 +73,27 @@ class CarPlayBluetoothIap2(
     @SuppressLint("MissingPermission")
     fun connectTo(device: BluetoothDevice): Boolean {
         if (closed.get() || isIap2Connected) return isIap2Connected
+        if (!dialing.compareAndSet(false, true)) return false
+        val label = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: device.address
         var sock: BluetoothSocket? = null
         return try {
-            AppLog.i("CarPlayWireless: initiating Bluetooth iAP2 to ${device.address}")
+            AppLog.i("CarPlayWireless: initiating Bluetooth iAP2 to $label (${device.address})")
             runCatching { adapter.cancelDiscovery() }
             sock = device.createRfcommSocketToServiceRecord(UUID_IAP2_DEVICE)
             sock.connect()
-            AppLog.i("CarPlayWireless: Bluetooth iAP2 connected to ${device.address}")
+            if (isIap2Connected || closed.get()) {
+                runCatching { sock.close() }
+                return isIap2Connected
+            }
+            AppLog.i("CarPlayWireless: Bluetooth iAP2 connected to $label (${device.address})")
             handOffIap2(sock)
             true
         } catch (e: Exception) {
-            AppLog.w("CarPlayWireless: Bluetooth iAP2 connect to ${device.address} failed (${e.message})")
+            AppLog.w("CarPlayWireless: Bluetooth iAP2 connect to $label (${device.address}) failed (${e.message})")
             runCatching { sock?.close() }
             false
+        } finally {
+            dialing.set(false)
         }
     }
 

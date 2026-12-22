@@ -89,6 +89,13 @@ class CarPlayMdnsResponder(
     private val burstRemaining = AtomicInteger(0)
     private val seenQueries = ConcurrentHashMap.newKeySet<String>()
     private val seenPeers = ConcurrentHashMap.newKeySet<String>()
+    private val v4SendOkLogged = AtomicBoolean(false)
+    private val v6SendOkLogged = AtomicBoolean(false)
+    private val v4SendErrLogged = AtomicBoolean(false)
+    private val v6SendErrLogged = AtomicBoolean(false)
+    private val v4FirstRxLogged = AtomicBoolean(false)
+    private val v6FirstRxLogged = AtomicBoolean(false)
+    private val setIfaceErrLogged = AtomicBoolean(false)
 
     private var targetIface: NetworkInterface? = null
     private var ipv4Socket: MulticastSocket? = null
@@ -145,7 +152,8 @@ class CarPlayMdnsResponder(
             }
             ipv4Socket = sock4
             ipv4Joined = true
-            val msg = "mDNS IPv4 joined on $boundInterfaceName ($boundIpv4Address:${config.airPlayPort}, v6=${shortIpv6(advertisedIpv6)})"
+            val mcSupport = runCatching { iface?.supportsMulticast() }.getOrNull()
+            val msg = "mDNS IPv4 joined on $boundInterfaceName ($boundIpv4Address:${config.airPlayPort}, v6=${shortIpv6(advertisedIpv6)}, mc=$mcSupport)"
             AppLog.i("CarPlayWireless: $msg")
             CarPlayHandshakeLog.record(msg)
             ipv4Thread = Thread({ receiveLoop(sock4, isIpv6 = false, chosenIpv4) }, "carplay-mdns-v4")
@@ -287,6 +295,7 @@ class CarPlayMdnsResponder(
             }
             nsdManager = mgr
             nsdListener = listener
+            CarPlayHandshakeLog.record("NsdManager registering $cleanName ($NSD_AIRPLAY_TYPE) port=${config.airPlayPort}")
             mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
         } catch (e: Throwable) {
             val msg = "NsdManager backup failed (${e.javaClass.simpleName}: ${e.message}) — continuing"
@@ -363,6 +372,16 @@ class CarPlayMdnsResponder(
             val senderIp = sender.hostAddress?.substringBefore('%') ?: continue
             // Skip our own echoed packets on the local interface.
             if (isSelfAddress(sender, chosenIpv4)) continue
+
+            val firstRxFlag = if (isIpv6) v6FirstRxLogged else v4FirstRxLogged
+            if (firstRxFlag.compareAndSet(false, true)) {
+                val firstQ = runCatching {
+                    if (readU16(data, 4) > 0) decodeName(data, 12).first else "(no-q)"
+                }.getOrDefault("?")
+                CarPlayHandshakeLog.record(
+                    "mDNS RX ${if (isIpv6) "v6" else "v4"} first peer packet from $senderIp:$senderPort (${packet.length}B, q=$firstQ)"
+                )
+            }
 
             val queryMatch = inspectQuery(data)
             if (queryMatch != null) {
@@ -484,11 +503,32 @@ class CarPlayMdnsResponder(
     }
 
     private fun sendDatagram(sock: MulticastSocket, bytes: ByteArray, dest: InetAddress, port: Int) {
+        val isV6Dest = dest is Inet6Address
+        val tag = if (isV6Dest) "IPv6" else "IPv4"
         try {
-            targetIface?.let { runCatching { sock.networkInterface = it } }
+            targetIface?.let { iface ->
+                try {
+                    sock.networkInterface = iface
+                } catch (e: Throwable) {
+                    if (setIfaceErrLogged.compareAndSet(false, true)) {
+                        CarPlayHandshakeLog.record("mDNS $tag setNetworkInterface($boundInterfaceName) failed (${e.javaClass.simpleName}: ${e.message})")
+                    }
+                }
+            }
             sock.send(DatagramPacket(bytes, bytes.size, InetSocketAddress(dest, port)))
-        } catch (_: Throwable) {
-            // Non-fatal: keep responder and AirPlay RTSP running.
+            val okFlag = if (isV6Dest) v6SendOkLogged else v4SendOkLogged
+            if (okFlag.compareAndSet(false, true)) {
+                val destText = dest.hostAddress?.substringBefore('%') ?: dest.toString()
+                CarPlayHandshakeLog.record("mDNS $tag send OK on $boundInterfaceName -> $destText:$port (${bytes.size}B)")
+            }
+        } catch (e: Throwable) {
+            val errFlag = if (isV6Dest) v6SendErrLogged else v4SendErrLogged
+            if (errFlag.compareAndSet(false, true)) {
+                val destText = dest.hostAddress?.substringBefore('%') ?: dest.toString()
+                val msg = "mDNS $tag send failed on $boundInterfaceName -> $destText:$port (${e.javaClass.simpleName}: ${e.message})"
+                AppLog.w("CarPlayWireless: $msg")
+                CarPlayHandshakeLog.record(msg)
+            }
         }
     }
 
