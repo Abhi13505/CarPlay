@@ -41,7 +41,6 @@ googleServices = "4.5.0"
 credentials = "1.5.0"
 googleid = "1.1.1"
 bouncycastle = "1.78.1"
-jmdns = "3.5.1"
 ddPlist = "1.28"
 protobufJava = "3.25.5"
 conscryptAndroid = "2.6.1"
@@ -101,7 +100,6 @@ androidx-credentials-play-services = { group = "androidx.credentials", name = "c
 googleid = { group = "com.google.android.libraries.identity.googleid", name = "googleid", version.ref = "googleid" }
 bouncycastle-prov = { group = "org.bouncycastle", name = "bcprov-jdk15to18", version.ref = "bouncycastle" }
 bouncycastle-pkix = { group = "org.bouncycastle", name = "bcpkix-jdk15to18", version.ref = "bouncycastle" }
-jmdns = { group = "org.jmdns", name = "jmdns", version.ref = "jmdns" }
 dd-plist = { group = "com.googlecode.plist", name = "dd-plist", version.ref = "ddPlist" }
 protobuf-java = { group = "com.google.protobuf", name = "protobuf-java", version.ref = "protobufJava" }
 conscrypt-android = { group = "org.conscrypt", name = "conscrypt-android", version.ref = "conscryptAndroid" }

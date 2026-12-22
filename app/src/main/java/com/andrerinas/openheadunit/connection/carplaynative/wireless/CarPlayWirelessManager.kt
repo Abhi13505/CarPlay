@@ -209,8 +209,16 @@ class CarPlayWirelessManager(
         val config = link()
         activeConfig = config
         val wifi = if (config.link == CarPlayWirelessLink.WIFI_DIRECT) {
-            startLocalHotspotIfSupported()
-            waitForWifiNetwork().also { if (it == null) stopLocalHotspot() }
+            // Reuse an existing Wi-Fi Direct group whenever p2p0 is already up so Connect Now never rotates SSID/passphrase.
+            refreshExistingP2pGroup()
+            val existing = resolveWifiNetwork()
+            if (existing != null && !existing.ssid.isNullOrBlank() && existing.passphrase != null) {
+                CarPlayHandshakeLog.record("Reusing existing Wi-Fi Direct group '${existing.ssid}' (${existing.interfaceName} ${existing.ipv4.hostAddress})")
+                existing
+            } else {
+                startLocalHotspotIfSupported()
+                waitForWifiNetwork()
+            }
         } else {
             waitForNamedNetwork(config)
         }
@@ -246,7 +254,11 @@ class CarPlayWirelessManager(
 
             // Hold MulticastLock while wireless CarPlay discovery is active.
             acquireMulticastLock()
-            val responder = startMdnsResponder(wifi, macText, identity.pairingId, publicKeyHex)
+            val responder = runCatching { startMdnsResponder(wifi, macText, identity.pairingId, publicKeyHex) }
+                .onFailure {
+                    CarPlayHandshakeLog.record("mDNS responder warning (${it.javaClass.simpleName}: ${it.message}) — keeping AirPlay RTSP running")
+                }
+                .getOrNull()
             mdns = responder
             onStage("WIFI_READY", wifi.ipv4.hostAddress ?: "")
 
@@ -289,28 +301,32 @@ class CarPlayWirelessManager(
             runCatching { InetAddress.getByName("::") }.getOrNull(),
             runCatching { InetAddress.getByName("0.0.0.0") }.getOrNull(),
         )
+        // Pass 1: strictly try port 7000 on :: and 0.0.0.0 before ever falling back to ephemeral port 0.
         var lastError: Exception? = null
-        for (bind in candidates) {
-            val airPlay = AirPlayServer(
-                bindAddress = bind,
-                info = info,
-                identity = identity,
-                pairings = storage.pairings(),
-                signer = signer,
-                video = video,
-                audio = audio,
-                listener = WirelessAirPlayEvents(),
-                elapsed = clock,
-                acceptsPeer = { peer -> !peer.isLoopbackAddress },
-            )
-            try {
-                airPlayPort = airPlay.start()
-                CarPlayHandshakeLog.record("AirPlay bound ${bind.hostAddress}:$airPlayPort (SO_REUSEADDR, TCP_NODELAY)")
-                return airPlay
-            } catch (e: Exception) {
-                lastError = e
-                runCatching { airPlay.close() }
-                CarPlayHandshakeLog.record("AirPlay bind ${bind.hostAddress}:7000 failed (${e.javaClass.simpleName}: ${e.message})")
+        for (strictPort in listOf(true, false)) {
+            for (bind in candidates) {
+                val airPlay = AirPlayServer(
+                    bindAddress = bind,
+                    info = info,
+                    identity = identity,
+                    pairings = storage.pairings(),
+                    signer = signer,
+                    video = video,
+                    audio = audio,
+                    listener = WirelessAirPlayEvents(),
+                    elapsed = clock,
+                    acceptsPeer = { peer -> !peer.isLoopbackAddress },
+                )
+                try {
+                    airPlayPort = airPlay.start(strictPort = strictPort)
+                    CarPlayHandshakeLog.record("AirPlay bound ${bind.hostAddress}:$airPlayPort (SO_REUSEADDR, TCP_NODELAY)")
+                    return airPlay
+                } catch (e: Exception) {
+                    lastError = e
+                    runCatching { airPlay.close() }
+                    val targetPort = if (strictPort) "7000" else "ephemeral"
+                    CarPlayHandshakeLog.record("AirPlay bind ${bind.hostAddress}:$targetPort failed (${e.javaClass.simpleName}: ${e.message})")
+                }
             }
         }
         throw lastError ?: IOException("Unable to bind AirPlay RTSP server")
@@ -323,6 +339,7 @@ class CarPlayWirelessManager(
         publicKeyHex: String,
     ): CarPlayMdnsResponder {
         val responder = CarPlayMdnsResponder(
+            context = appContext,
             config = CarPlayMdnsResponder.Config(
                 displayName = product.name,
                 deviceIdMac = macText,
@@ -381,15 +398,14 @@ class CarPlayWirelessManager(
             mdns?.resetDiscovery()
         }
         if (reason == CarPlayNativeManager.USER_EXIT) {
-            // Fully disconnect on user exit: close AirPlay, Bluetooth iAP2, mDNS, and the P2P AP
-            // so the iPhone does not auto-reconnect 2 seconds later and can rejoin normal Wi-Fi.
-            // Tapping "Start Wireless CarPlay" on the Home screen calls start() again cleanly.
+            // Fully disconnect on explicit user exit: tear down the P2P AP too so the iPhone
+            // does not auto-reconnect 2 seconds later and can rejoin normal Wi-Fi.
             stoppedByUser = true
-            close()
+            stopAll(removeP2pGroup = true)
         }
     }
 
-    fun stopAll() {
+    fun stopAll(removeP2pGroup: Boolean = false) {
         generation.incrementAndGet()
         running.set(false)
         stopSession("wireless manager stopped")
@@ -401,7 +417,9 @@ class CarPlayWirelessManager(
         mdns = null
         runCatching { server?.close() }
         server = null
-        stopLocalHotspot()
+        if (removeP2pGroup) {
+            stopLocalHotspot()
+        }
         releaseMulticastLock()
     }
 
@@ -443,6 +461,9 @@ class CarPlayWirelessManager(
         activeIap2Runner = null
 
         val config = activeConfig
+        if (config.link == CarPlayWirelessLink.WIFI_DIRECT) {
+            refreshExistingP2pGroup()
+        }
         var wifi = CarPlayWirelessLinkPolicy.networkFor(config.link, ::resolveWifiNetwork) { currentNamedNetwork(config) }
         if (wifi == null && config.link == CarPlayWirelessLink.WIFI_DIRECT) {
             ensureWifiDirectApReady()
@@ -477,10 +498,13 @@ class CarPlayWirelessManager(
 
         // Rebuild mDNS if interface changed or socket closed; otherwise blast an immediate re-announce.
         val currentMdns = mdns
-        if (currentMdns == null || !currentMdns.boundInterfaceName.equals(wifi.interfaceName, ignoreCase = true)) {
+        if (currentMdns == null ||
+            !currentMdns.boundInterfaceName.equals(wifi.interfaceName, ignoreCase = true) ||
+            (!currentMdns.ipv4Joined && !currentMdns.ipv6Joined && !currentMdns.nsdRegistered)
+        ) {
             runCatching { currentMdns?.close() }
             mdns = runCatching { startMdnsResponder(wifi, macText, identity.pairingId, pubHex) }
-                .onFailure { CarPlayHandshakeLog.record("Connect Now: mDNS restart failed (${it.message})") }
+                .onFailure { CarPlayHandshakeLog.record("Connect Now: mDNS restart warning (${it.message})") }
                 .getOrNull()
         } else {
             currentMdns.resetDiscovery()

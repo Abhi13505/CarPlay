@@ -93,10 +93,14 @@ class AirPlayServer(
     private val keyframeLogged = AtomicBoolean(false)
 
     /** Binds the control listener and returns its port. Call once. */
-    fun start(): Int {
+    fun start(strictPort: Boolean = false): Int {
         check(!closed.get() && server == null) { "AirPlayServer is single use" }
         val listening = resources.track(
-            try { sockets.bindTcp(7000, 2) } catch (_: IOException) { sockets.bindTcp(0, 2) },
+            if (strictPort) {
+                sockets.bindTcp(7000, 2)
+            } else {
+                try { sockets.bindTcp(7000, 2) } catch (_: IOException) { sockets.bindTcp(0, 2) }
+            },
         )
         server = listening
         resources.spawn("carplay-airplay-accept") { acceptLoop(listening) }
@@ -385,7 +389,12 @@ class AirPlayServer(
             Route.Other -> Rtsp.Response()
         }
 
-        private fun decode(body: ByteArray): PlistValue? = try { BinaryPlist.decode(body) } catch (_: PlistException) { null }
+        private fun decode(body: ByteArray): PlistValue? = try {
+            BinaryPlist.decode(body)
+        } catch (e: PlistException) {
+            CarPlayHandshakeLog.record("AirPlay plist decode error during ${inFlight ?: "RTSP"}: ${e.message}")
+            null
+        }
 
         private fun setup(request: Rtsp.Request): Rtsp.Response {
             val body = decode(request.body) ?: return Rtsp.Response(400)
