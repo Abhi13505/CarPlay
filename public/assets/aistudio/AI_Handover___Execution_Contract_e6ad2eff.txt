@@ -1,0 +1,44 @@
+# Topway TS7 Dual-Projection App — Final Engineering Contract & Phased Build Rules
+
+The v3 `implementation_plan.md` is approved as our architecture baseline. Before generating any source code (after I paste my `ts7_probe_report.txt`), incorporate these 3 final refinements and follow the strict 4-milestone execution rules below.
+
+---
+
+## 1. Final 3 Refinements to Lock In
+
+1. **Display DPI & Physical Dimension Negotiation (`1024 × 600`):**
+   - Both CarPlay and Android Auto determine layout density (e.g., CarPlay split-screen dashboard vs single-pane, Android Auto Coolwalk) from negotiated **width, height, and physical dimensions (mm) / DPI**, not just pixel resolution.
+   - Add a **UI Density / DPI** setting (`160` / `180` / `200` DPI) alongside the `800 × 480` (HWC-scaled) and `1024 × 600` (native) presets so icons stay crisp and driving-sized even at `800 × 480`.
+
+2. **Idle Audio Focus Discipline (Don't Mute Car Radio):**
+   - Because `ProjectionDaemonService` runs persistently in the background, it must **NEVER** request `AUDIOFOCUS_GAIN` while in `IdleWatching` or `Handshaking`.
+   - Request audio focus strictly when entering `Streaming` (or when Navigation/Voice audio actually starts), and release it immediately on disconnect or ACC sleep so Topway's native FM radio / music apps are never muted when no phone is connected.
+
+3. **Zero-Stall Watchdog & Logging Safety:**
+   - Disable verbose `Log.d` / `Log.v` on video, audio, and touch hot paths in release builds (`BuildConfig.DEBUG` guard) — `logd` I/O on Android 8.1 Cortex-A7 causes measurable audio jitter.
+
+---
+
+## 2. Strict 4-Milestone Build Order (Do NOT Dump Everything at Once)
+
+Do not attempt to generate the entire dual-protocol app in one pass. After receiving `ts7_probe_report.txt`, build and verify in this exact order:
+
+- **Milestone 1 — Skeleton, Diagnostics & Hardware Verification APK:**
+  - Pure XML dark UI (`1024 × 600`), `com.custom.autolink`, `DIPLAY_AUTH_ASSETS_DIR` Gradle hook.
+  - Live Diagnostics screen + built-in `MediaCodec` H.264 Baseline/Main probe + C++ `Oboe`/OpenSL ES 3-channel test tone (verifies zero-GC audio & native HAL rate on the TS7 before adding network protocols).
+- **Milestone 2 — Apple CarPlay Engine (`DiPlay` Integration):**
+  - Integrate `shihabal3amri/DiPlay` Kotlin core + Opus/Speex JNI + `VpnService` USB NCM + zero-copy `SurfaceView` + 3-channel audio + Profile 11 A2DP-Sink surgical disconnect/restore.
+  - Verify smooth wireless + wired CarPlay on the TS7.
+- **Milestone 3 — Android Auto Engine (`DiAuto` Integration):**
+  - Integrate `shihabal3amri/DiAuto` AAP engine (USB AOA + Wireless BT RFCOMM/TCP `5277`) into the exact same shared `MediaCodec` + 3-channel `Oboe` sink.
+  - Verify smooth wireless + wired Android Auto on the TS7.
+- **Milestone 4 — OEM-Instant Daemon & Automotive Polish:**
+  - Boot/ACC wake recovery, 2-tier SoftAP (`SWIFT` / `LocalOnlyHotspot`), 3-second Priority Phone arbitration, 1-tap Switch Phone overlay, Reverse Camera `< 0.5 s` IDR resume, Auto Day/Night (ILL/solar), Thermal Watchdog (`> 33 ms`), and Steering Wheel `KeyEvent` remapping.
+
+---
+
+## 3. Coding Rules for Every Milestone
+- Never write stub/fake protocol handlers—use real `DiPlay` and `DiAuto` code paths.
+- Keep `minSdk = 26`, `targetSdk = 27` (or `28`), `abiFilters = ["armeabi-v7a"]` (unless `ts7_probe_report.txt` confirms `arm64-v8a`).
+- Zero Jetpack Compose, zero `TextureView`, zero per-frame Kotlin `ByteArray` allocations on media/touch threads.
+- Wait for my `ts7_probe_report.txt` before generating Milestone 1.

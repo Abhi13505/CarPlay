@@ -1,0 +1,199 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/cockpit_bg"
+    android:orientation="vertical"
+    android:paddingLeft="18dp"
+    android:paddingTop="12dp"
+    android:paddingRight="18dp"
+    android:paddingBottom="12dp">
+
+    <!-- Header Bar -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <ImageButton
+            android:id="@+id/btn_diag_back"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:background="@drawable/bg_btn_slate"
+            android:contentDescription="@string/cd_back"
+            android:padding="12dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_back" />
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginLeft="12dp"
+            android:layout_weight="1"
+            android:fontFamily="sans-serif-medium"
+            android:text="Hardware &amp; TS7 Diagnostics"
+            android:textColor="@color/text_primary"
+            android:textSize="19sp" />
+
+        <Button
+            android:id="@+id/btn_run_codec_test"
+            style="@style/CockpitActionButton"
+            android:layout_width="wrap_content"
+            android:layout_height="44dp"
+            android:minHeight="44dp"
+            android:background="@drawable/bg_btn_blue"
+            android:text="@string/btn_run_codec_test"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/btn_diag_refresh"
+            style="@style/CockpitActionButton"
+            android:layout_width="wrap_content"
+            android:layout_height="44dp"
+            android:layout_marginLeft="8dp"
+            android:minHeight="44dp"
+            android:text="@string/btn_refresh"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/btn_diag_export"
+            style="@style/CockpitActionButton"
+            android:layout_width="wrap_content"
+            android:layout_height="44dp"
+            android:layout_marginLeft="8dp"
+            android:minHeight="44dp"
+            android:background="@drawable/bg_btn_green"
+            android:text="@string/btn_export_report"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- 3-Channel Zero-GC Audio Bench Bar -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:background="@drawable/bg_card"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:padding="10dp">
+
+        <Button
+            android:id="@+id/btn_tone_ch1"
+            style="@style/CockpitActionButton"
+            android:layout_width="0dp"
+            android:layout_height="48dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_btn_blue"
+            android:text="@string/btn_ch1_media"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/btn_tone_ch2"
+            style="@style/CockpitActionButton"
+            android:layout_width="0dp"
+            android:layout_height="48dp"
+            android:layout_marginLeft="8dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_btn_amber"
+            android:text="@string/btn_ch2_nav"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/btn_tone_ch3"
+            style="@style/CockpitActionButton"
+            android:layout_width="0dp"
+            android:layout_height="48dp"
+            android:layout_marginLeft="8dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_btn_green"
+            android:text="@string/btn_ch3_voice"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/btn_tone_stop"
+            style="@style/CockpitActionButton"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:layout_marginLeft="8dp"
+            android:text="@string/btn_stop_audio"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Live Diagnostics Scroll View (2-column landscape grid) -->
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_marginTop="10dp"
+        android:layout_weight="1"
+        android:fillViewport="true">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/tv_self_probe_summary"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_card_blue"
+                android:fontFamily="monospace"
+                android:lineSpacingMultiplier="1.25"
+                android:padding="12dp"
+                android:text="Running Self-Probe (ABIs · H.264 · ColorFmts · Audio HAL · Hotspot · 5GHz · Profile 11)…"
+                android:textColor="@color/text_primary"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/tv_audio_live"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_card"
+                android:fontFamily="monospace"
+                android:padding="12dp"
+                android:text="Audio Bench: Idle (no AudioFocus held)"
+                android:textColor="@color/accent_cyan"
+                android:textSize="12sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tv_diag_col_left"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_card"
+                    android:fontFamily="monospace"
+                    android:lineSpacingMultiplier="1.25"
+                    android:padding="14dp"
+                    android:text="Probing device…"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12sp" />
+
+                <View
+                    android:layout_width="10dp"
+                    android:layout_height="1dp" />
+
+                <TextView
+                    android:id="@+id/tv_diag_col_right"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_card"
+                    android:fontFamily="monospace"
+                    android:lineSpacingMultiplier="1.25"
+                    android:padding="14dp"
+                    android:text="Probing codecs &amp; transports…"
+                    android:textColor="@color/text_primary"
+                    android:textSize="12sp" />
+            </LinearLayout>
+        </LinearLayout>
+    </ScrollView>
+
+</LinearLayout>

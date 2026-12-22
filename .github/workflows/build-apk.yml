@@ -1,0 +1,99 @@
+name: Build CarPlay APK & Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK, NDK & CMake
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK and CMake
+        run: |
+          sdkmanager --licenses || true
+          sdkmanager "ndk;26.3.11579264" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure debug keystore exists
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Build Debug APK (with Native Oboe OpenSL ES)
+        run: ./gradlew :app:assembleDebug -PENABLE_NATIVE_BUILD=true --stacktrace
+
+      - name: Prepare APK artifact
+        run: |
+          mkdir -p release-assets
+          cp app/build/outputs/apk/debug/app-debug.apk release-assets/CarPlay-TS7-debug.apk
+          ls -lh release-assets/
+
+      - name: Upload APK as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarPlay-TS7-debug-apk
+          path: release-assets/CarPlay-TS7-debug.apk
+
+      - name: Determine release tag
+        id: rel_tag
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "tag=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+            echo "name=CarPlay ${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+            echo "prerelease=false" >> $GITHUB_OUTPUT
+          else
+            echo "tag=latest" >> $GITHUB_OUTPUT
+            echo "name=CarPlay Latest Build (${GITHUB_SHA::7})" >> $GITHUB_OUTPUT
+            echo "prerelease=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Publish APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.rel_tag.outputs.tag }}
+          name: ${{ steps.rel_tag.outputs.name }}
+          prerelease: ${{ steps.rel_tag.outputs.prerelease }}
+          make_latest: "true"
+          body: |
+            Automated build of **CarPlay** (`com.custom.autolink`) for Topway TS7 / Unisoc UIS8141E.
+            - Portable ABIs: `armeabi-v7a` (`-march=armv7-a -mfpu=neon -O3`) & `arm64-v8a`
+            - Native Audio: C++ **Oboe** forcing `oboe::AudioApi::OpenSLES` (API 27 safe)
+            - Video: Zero-copy H.264 Baseline/Main `MediaCodec` -> `SurfaceView`
+            - Built-in Diagnostics: Self-Probe summary + Save Report to Downloads
+          files: release-assets/CarPlay-TS7-debug.apk

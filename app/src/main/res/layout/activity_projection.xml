@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/cockpit_bg">
+
+    <!-- Zero-Copy Hardware SurfaceView (NO TextureView, NO EGL shaders) -->
+    <SurfaceView
+        android:id="@+id/projection_surface"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- Subtle Live Telemetry HUD (Top Edge, auto-hidable) -->
+    <LinearLayout
+        android:id="@+id/hud_top"
+        android:layout_width="match_parent"
+        android:layout_height="44dp"
+        android:layout_gravity="top"
+        android:background="@color/overlay_scrim"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingLeft="14dp"
+        android:paddingRight="14dp">
+
+        <TextView
+            android:id="@+id/tv_proj_protocol"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:fontFamily="sans-serif-medium"
+            android:text="HARDWARE BENCH · H.264 ZERO-COPY"
+            android:textColor="@color/accent_carplay"
+            android:textSize="13sp" />
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
+        <TextView
+            android:id="@+id/tv_proj_stats"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:text="Codec: probing · 0.0 ms · Drops: 0"
+            android:textColor="@color/text_primary"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Bottom Touch Ring + Quick OEM Overlay Bar -->
+    <LinearLayout
+        android:id="@+id/hud_bottom"
+        android:layout_width="match_parent"
+        android:layout_height="64dp"
+        android:layout_gravity="bottom"
+        android:background="@color/overlay_scrim"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingLeft="14dp"
+        android:paddingRight="14dp">
+
+        <Button
+            android:id="@+id/btn_proj_home"
+            style="@style/CockpitActionButton"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:text="@string/btn_home" />
+
+        <Button
+            android:id="@+id/btn_proj_switch"
+            style="@style/CockpitActionButton"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:layout_marginLeft="8dp"
+            android:text="@string/btn_switch_phone" />
+
+        <Button
+            android:id="@+id/btn_proj_rebind"
+            style="@style/CockpitActionButton"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:layout_marginLeft="8dp"
+            android:background="@drawable/bg_btn_amber"
+            android:text="@string/btn_rebind_test" />
+
+        <Button
+            android:id="@+id/btn_proj_diag"
+            style="@style/CockpitActionButton"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:layout_marginLeft="8dp"
+            android:text="@string/tile_diagnostics" />
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
+        <TextView
+            android:id="@+id/tv_touch_coords"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:text="Touch: (--, --) · 0 ev/s"
+            android:textColor="@color/text_secondary"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Always-Accessible Compact Edge Toggle Button -->
+    <Button
+        android:id="@+id/btn_overlay_toggle"
+        android:layout_width="76dp"
+        android:layout_height="48dp"
+        android:layout_gravity="top|end"
+        android:layout_marginTop="48dp"
+        android:layout_marginRight="8dp"
+        android:background="@drawable/bg_btn_slate"
+        android:stateListAnimator="@null"
+        android:text="@string/btn_toggle_overlay"
+        android:textAllCaps="false"
+        android:textColor="@color/text_secondary"
+        android:textSize="11sp" />
+
+</FrameLayout>

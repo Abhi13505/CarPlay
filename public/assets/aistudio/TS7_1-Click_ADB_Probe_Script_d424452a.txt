@@ -1,0 +1,84 @@
+# Run this on your Mac/Linux terminal (or Git Bash on Windows) after connecting to your TS7 via ADB:
+#   adb connect <TS7_IP>:5555
+#   bash ts7_probe_script.txt
+# It will create a single file called `ts7_probe_report.txt` to paste to your coding AI.
+
+OUT="ts7_probe_report.txt"
+echo "=== TOPWAY TS7 HARDWARE & OS PROBE REPORT ===" > "$OUT"
+date >> "$OUT"
+
+run_section() {
+  echo "" >> "$OUT"
+  echo "==========================================" >> "$OUT"
+  echo "### $1" >> "$OUT"
+  echo "==========================================" >> "$OUT"
+  shift
+  "$@" >> "$OUT" 2>&1
+}
+
+run_section "1. OS, Build Fingerprint & CPU ABI" adb shell '
+  echo "abilist: $(getprop ro.product.cpu.abilist)"
+  echo "release: $(getprop ro.build.version.release)"
+  echo "sdk: $(getprop ro.build.version.sdk)"
+  echo "fingerprint: $(getprop ro.build.fingerprint)"
+  cat /proc/cpuinfo
+'
+
+run_section "2. Hardware H.264 / AAC MediaCodec Decoders" adb shell '
+  dumpsys media.codec | grep -E "OMX\.|video/avc|audio/mp4a|Decoder"
+  echo "--- media_codecs.xml (first 120 lines) ---"
+  cat /vendor/etc/media_codecs.xml /etc/media_codecs.xml 2>/dev/null | head -n 120
+'
+
+run_section "3. USB Enumeration & Competing Topway Services" adb shell '
+  lsusb 2>/dev/null
+  ls -la /dev/bus/usb/*/* 2>/dev/null
+  dumpsys usb | head -n 80
+  echo "--- Packages ---"
+  pm list packages | grep -iE "topway|syu|tw|ts|carplay|zlink|tlink|autokit|headunit|bt|mcu|diplay"
+  echo "--- Processes ---"
+  ps -A | grep -iE "usb|bt|audio|topway|syu|zlink|tlink|car|diplay"
+'
+
+run_section "4. Hotspot / Wi-Fi Interface & Bluetooth Summary" adb shell '
+  ip addr
+  echo "--- Wi-Fi SoftAP ---"
+  dumpsys wifi | grep -iE "softap|tether|ssid|interface|rssi|freq" | head -n 60
+  echo "--- Bluetooth Manager ---"
+  dumpsys bluetooth_manager | head -n 60
+'
+
+run_section "5. RAM, Thermal Zones & CPU Governor" adb shell '
+  free -m
+  echo "governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)"
+  echo "max_freq: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null)"
+  cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null
+'
+
+run_section "6. Native Audio HAL Sample Rate & Buffer" adb shell '
+  dumpsys media.audio_flinger | grep -iE "Sample rate|Frame count|HAL|FAST|Output thread" | head -n 40
+'
+
+run_section "7. Android BT Stack vs Topway MCU Ownership" adb shell '
+  dumpsys bluetooth_manager | grep -iE "enabled|state|bonded|connected|44:A7|Abhishek"
+'
+
+run_section "8. 5 GHz SoftAP Hardware Support" adb shell '
+  dumpsys wifi | grep -iE "5GHz|band|dual|ap_band|softap" | head -n 30
+'
+
+run_section "9. Topway ACC, Reverse Camera, ILL & BT Broadcasts" adb shell '
+  dumpsys activity broadcasts | grep -iE "topway|syu|tw\.|acc|reverse|backcar|ill|bt" | head -n 40
+'
+
+run_section "10. Topway Sleep Whitelist & Doze State" adb shell '
+  find /system /vendor /oem /data -iname "*white*" -o -iname "*topway*" 2>/dev/null | head -n 40
+  dumpsys deviceidle | head -n 40
+'
+
+run_section "11. SoftAP Permissions & Global Tethering Settings" adb shell '
+  dumpsys connectivity tethering
+  settings list global | grep -iE "tether|wifi|bt"
+'
+
+echo "Done! Saved full report to $OUT"

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="cockpit_bg">#FF0A0D12</color>
+    <color name="cockpit_surface">#FF141A24</color>
+    <color name="cockpit_surface_elevated">#FF1C2432</color>
+    <color name="cockpit_surface_pressed">#FF253042</color>
+    <color name="cockpit_border">#FF2A3444</color>
+    <color name="cockpit_border_bright">#FF3B4961</color>
+
+    <color name="text_primary">#FFF2F5F9</color>
+    <color name="text_secondary">#FF9AA8BC</color>
+    <color name="text_muted">#FF6B788D</color>
+
+    <color name="accent_carplay">#FF3B82F6</color>
+    <color name="accent_carplay_dim">#FF1E3A63</color>
+    <color name="accent_aa">#FF22C55E</color>
+    <color name="accent_aa_dim">#FF164329</color>
+    <color name="accent_amber">#FFF59E0B</color>
+    <color name="accent_amber_dim">#FF4A3410</color>
+    <color name="accent_red">#FFEF4444</color>
+    <color name="accent_red_dim">#FF4D1A1A</color>
+    <color name="accent_cyan">#FF06B6D4</color>
+
+    <color name="overlay_scrim">#CC0A0D12</color>
+    <color name="transparent">#00000000</color>
+</resources>
