@@ -14,6 +14,7 @@ import com.andrerinas.openheadunit.connection.carplaynative.SingleSessionBoxGate
 import com.andrerinas.openheadunit.connection.carplaynative.usb.AndroidIphoneUsb
 import com.andrerinas.openheadunit.connection.carplaynative.usb.AndroidNcm
 import com.andrerinas.openheadunit.connection.carplaynative.usb.IphoneUsbPolicy
+import com.andrerinas.openheadunit.connection.carplaynative.airplay.AirPlayTouchReport
 import com.andrerinas.openheadunit.connection.carplaynative.wireless.CarPlayWirelessLink
 import com.andrerinas.openheadunit.connection.carplaynative.wireless.CarPlayWirelessManager
 import com.andrerinas.openheadunit.utils.AppLog
@@ -124,6 +125,9 @@ class CarPlayTransport(
         wirelessManager?.onSurfaceReady(width, height)
     }
 
+    fun sendTouch(contacts: List<AirPlayTouchReport.Contact>): Boolean =
+        wirelessManager?.sendTouch(contacts) == true
+
     private fun ensureManager(): CarPlayWirelessManager {
         wirelessManager?.let { return it }
         val mgr = CarPlayWirelessManager(
@@ -137,10 +141,12 @@ class CarPlayTransport(
             onRaiseScreen = { onEvent("RAISE_SCREEN", "iPhone") },
             options = {
                 CarPlayNativeOptions(
-                    rightHandDrive = false,
+                    rightHandDrive = CockpitPrefs.rightHandDrive,
                     nightMode = SolarDayNightCalculator.isNightNow(),
                     disableAudioOutput = CockpitPrefs.musicViaCarBt,
-                    fps = 30
+                    fps = CockpitPrefs.fpsCap,
+                    physicalWidthMm = CockpitPrefs.physicalWidthMm().toLong(),
+                    physicalHeightMm = CockpitPrefs.physicalHeightMm().toLong(),
                 )
             },
             link = {
@@ -153,7 +159,8 @@ class CarPlayTransport(
                     password = CockpitPrefs.hotspotPassword
                 )
             },
-            onStage = { stage, detail -> handleStage(stage, detail) }
+            onStage = { stage, detail -> handleStage(stage, detail) },
+            onFlush = { ProjectionDaemonService.sharedDecoder?.flush() }
         )
         wirelessManager = mgr
         return mgr

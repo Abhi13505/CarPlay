@@ -193,7 +193,7 @@
                         android:layout_width="0dp"
                         android:layout_height="54dp"
                         android:layout_weight="1"
-                        android:text="Display Size: Smooth / Low-Lag" />
+                        android:text="Resolution: Sharp 1024×600" />
 
                     <Button
                         android:id="@+id/btn_daynight_cycle"
@@ -203,15 +203,30 @@
                         android:layout_marginLeft="10dp"
                         android:layout_weight="1"
                         android:text="Day / Night: Auto" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:orientation="horizontal">
 
                     <Button
                         android:id="@+id/btn_bt_audio_toggle"
                         style="@style/CockpitActionButton"
                         android:layout_width="0dp"
                         android:layout_height="54dp"
+                        android:layout_weight="1"
+                        android:text="Music via Car Bluetooth: OFF" />
+
+                    <Button
+                        android:id="@+id/btn_rhd_toggle"
+                        style="@style/CockpitActionButton"
+                        android:layout_width="0dp"
+                        android:layout_height="54dp"
                         android:layout_marginLeft="10dp"
                         android:layout_weight="1"
-                        android:text="Audio via Car Bluetooth: OFF" />
+                        android:text="Driver Side: Left-Hand Drive" />
                 </LinearLayout>
             </LinearLayout>
 

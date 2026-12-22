@@ -138,6 +138,9 @@ googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.W
 // This makes it easy to add them back in the future if needed.
 dependencies {
   implementation(libs.bouncycastle.prov)
+  implementation(libs.bouncycastle.pkix)
+  implementation(libs.jmdns)
+  implementation(libs.dd.plist)
   implementation(libs.protobuf.java)
   implementation(libs.conscrypt.android)
   implementation(libs.androidx.core.ktx)

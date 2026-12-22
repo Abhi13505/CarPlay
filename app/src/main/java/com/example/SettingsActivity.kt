@@ -27,6 +27,7 @@ class SettingsActivity : Activity() {
     private lateinit var btnDisplaySize: Button
     private lateinit var btnDayNight: Button
     private lateinit var btnBtAudio: Button
+    private lateinit var btnRhd: Button
     private lateinit var tvSwcHint: TextView
     private lateinit var btnSwcPlay: Button
     private lateinit var btnSwcNext: Button
@@ -48,6 +49,7 @@ class SettingsActivity : Activity() {
         btnDisplaySize = findViewById(R.id.btn_display_size_cycle)
         btnDayNight = findViewById(R.id.btn_daynight_cycle)
         btnBtAudio = findViewById(R.id.btn_bt_audio_toggle)
+        btnRhd = findViewById(R.id.btn_rhd_toggle)
         tvSwcHint = findViewById(R.id.tv_swc_hint)
         btnSwcPlay = findViewById(R.id.btn_swc_play)
         btnSwcNext = findViewById(R.id.btn_swc_next)
@@ -113,6 +115,13 @@ class SettingsActivity : Activity() {
             val next = !CockpitPrefs.musicViaCarBt
             CockpitPrefs.musicViaCarBt = next
             CockpitPrefs.saveBool("music_via_car_bt", next)
+            refreshLabels()
+        }
+
+        btnRhd.setOnClickListener {
+            val next = !CockpitPrefs.rightHandDrive
+            CockpitPrefs.rightHandDrive = next
+            CockpitPrefs.saveBool("right_hand_drive", next)
             refreshLabels()
         }
 
@@ -211,6 +220,7 @@ class SettingsActivity : Activity() {
         btnDisplaySize.text = "Resolution: ${CockpitPrefs.displaySizeLabel()}"
         btnDayNight.text = "Day / Night: ${CockpitPrefs.dayNightLabel()}"
         btnBtAudio.text = "Music via Car Bluetooth: ${if (CockpitPrefs.musicViaCarBt) "ON" else "OFF"}"
+        btnRhd.text = "Driver Side: ${if (CockpitPrefs.rightHandDrive) "Right-Hand Drive" else "Left-Hand Drive"}"
         btnSwcPlay.text = "Play / Pause: ${CockpitPrefs.swcPlayPause}"
         btnSwcNext.text = "Next: ${CockpitPrefs.swcNext}"
         btnSwcPrev.text = "Previous: ${CockpitPrefs.swcPrev}"

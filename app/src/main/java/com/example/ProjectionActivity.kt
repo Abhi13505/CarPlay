@@ -10,6 +10,8 @@ import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.widget.ImageButton
+import com.andrerinas.openheadunit.connection.carplaynative.airplay.AirPlayTouchReport
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Pure full-screen zero-copy hardware SurfaceView projection screen.
@@ -22,6 +24,10 @@ class ProjectionActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var floatingPill: View
 
     private val touchRing = LockFreeTouchRing(64)
+    private val touchRunning = AtomicBoolean(false)
+    private var touchThread: Thread? = null
+    private val activeContacts = LinkedHashMap<Int, AirPlayTouchReport.Contact>()
+
     private val handler = Handler(Looper.getMainLooper())
     private val hidePillRunnable = Runnable {
         floatingPill.visibility = View.GONE
@@ -38,22 +44,58 @@ class ProjectionActivity : Activity(), SurfaceHolder.Callback {
         surfaceView.holder.addCallback(this)
 
         surfaceView.setOnTouchListener { v, ev ->
-            val ptrId = ev.getPointerId(ev.actionIndex)
-            touchRing.enqueue(
-                action = ev.actionMasked,
-                pointerId = ptrId,
-                rawX = ev.x,
-                rawY = ev.y,
-                surfaceW = v.width,
-                surfaceH = v.height,
-                targetW = CockpitPrefs.videoWidth(),
-                targetH = CockpitPrefs.videoHeight(),
-                timestampNs = ev.eventTime * 1_000_000L
-            )
-            if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            val targetW = CockpitPrefs.videoWidth()
+            val targetH = CockpitPrefs.videoHeight()
+            val action = ev.actionMasked
+            val tsNs = ev.eventTime * 1_000_000L
+            when (action) {
+                MotionEvent.ACTION_MOVE -> {
+                    for (i in 0 until ev.pointerCount) {
+                        touchRing.enqueue(
+                            action = MotionEvent.ACTION_MOVE,
+                            pointerId = ev.getPointerId(i),
+                            rawX = ev.getX(i),
+                            rawY = ev.getY(i),
+                            surfaceW = v.width,
+                            surfaceH = v.height,
+                            targetW = targetW,
+                            targetH = targetH,
+                            timestampNs = tsNs
+                        )
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    touchRing.enqueue(
+                        action = MotionEvent.ACTION_CANCEL,
+                        pointerId = -1,
+                        rawX = 0f,
+                        rawY = 0f,
+                        surfaceW = v.width,
+                        surfaceH = v.height,
+                        targetW = targetW,
+                        targetH = targetH,
+                        timestampNs = tsNs
+                    )
+                }
+                else -> {
+                    val idx = ev.actionIndex
+                    touchRing.enqueue(
+                        action = action,
+                        pointerId = ev.getPointerId(idx),
+                        rawX = ev.getX(idx),
+                        rawY = ev.getY(idx),
+                        surfaceW = v.width,
+                        surfaceH = v.height,
+                        targetW = targetW,
+                        targetH = targetH,
+                        timestampNs = tsNs
+                    )
+                }
+            }
+            if (action == MotionEvent.ACTION_DOWN) {
                 revealPillTemporarily()
             }
-            if (ev.actionMasked == MotionEvent.ACTION_UP) {
+            if (action == MotionEvent.ACTION_UP) {
                 v.performClick()
             }
             true
@@ -74,13 +116,67 @@ class ProjectionActivity : Activity(), SurfaceHolder.Callback {
     override fun onResume() {
         super.onResume()
         hideSystemUi()
+        startTouchSender()
     }
 
     override fun onPause() {
+        stopTouchSender()
         handler.removeCallbacks(hidePillRunnable)
         // Reverse-camera survival: detach Surface only — keep background session & audio alive
         ProjectionDaemonService.sharedDecoder?.detachSurface()
         super.onPause()
+    }
+
+    private fun startTouchSender() {
+        if (!touchRunning.compareAndSet(false, true)) return
+        touchThread = Thread({
+            while (touchRunning.get()) {
+                val drained = touchRing.drain { action, pointerId, x, y, _ ->
+                    val slot = if (pointerId in 0..1) pointerId else -1
+                    when (action) {
+                        MotionEvent.ACTION_DOWN,
+                        MotionEvent.ACTION_POINTER_DOWN,
+                        MotionEvent.ACTION_MOVE -> {
+                            if (slot >= 0) {
+                                activeContacts[slot] = AirPlayTouchReport.Contact(slot, x.toDouble(), y.toDouble(), down = true)
+                            }
+                        }
+                        MotionEvent.ACTION_UP,
+                        MotionEvent.ACTION_POINTER_UP -> {
+                            if (slot >= 0) {
+                                activeContacts[slot] = AirPlayTouchReport.Contact(slot, x.toDouble(), y.toDouble(), down = false)
+                                ProjectionDaemonService.sendTouch(activeContacts.values.toList())
+                                activeContacts.remove(slot)
+                            }
+                            return@drain
+                        }
+                        MotionEvent.ACTION_CANCEL -> {
+                            if (activeContacts.isNotEmpty()) {
+                                val lifted = activeContacts.values.map {
+                                    AirPlayTouchReport.Contact(it.id, it.x, it.y, down = false)
+                                }
+                                ProjectionDaemonService.sendTouch(lifted)
+                                activeContacts.clear()
+                            }
+                            return@drain
+                        }
+                    }
+                    if (activeContacts.isNotEmpty()) {
+                        ProjectionDaemonService.sendTouch(activeContacts.values.toList())
+                    }
+                }
+                if (drained == 0) {
+                    try { Thread.sleep(6L) } catch (_: InterruptedException) { break }
+                }
+            }
+        }, "carplay-touch-hid").apply { isDaemon = true; start() }
+    }
+
+    private fun stopTouchSender() {
+        if (!touchRunning.compareAndSet(true, false)) return
+        touchThread?.interrupt()
+        touchThread = null
+        activeContacts.clear()
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {

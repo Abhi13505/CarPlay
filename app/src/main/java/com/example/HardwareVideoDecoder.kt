@@ -30,8 +30,10 @@ class HardwareVideoDecoder(
     private var pendingKeyFrame: ByteArray? = null
     private var pendingKeyPtsUs: Long = 0L
 
-    @Volatile private var activeWidth = 800
-    @Volatile private var activeHeight = 480
+    private val firstDecodedLogged = AtomicBoolean(false)
+
+    @Volatile private var activeWidth = 1024
+    @Volatile private var activeHeight = 600
     @Volatile private var activeFps = 30
     @Volatile private var slowStreak = 0
     @Volatile var selectedCodecName: String = ""
@@ -95,8 +97,11 @@ class HardwareVideoDecoder(
                 start()
             }
             running.set(true)
+            firstDecodedLogged.set(false)
+            CarPlayHandshakeLog.record("MediaCodec started: $name (${width}x$height@${fps}fps)")
             true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            CarPlayHandshakeLog.record("MediaCodec start FAILED ($name, ${width}x$height): ${t.javaClass.simpleName}: ${t.message}")
             release()
             false
         }
@@ -115,6 +120,19 @@ class HardwareVideoDecoder(
             onRequestKeyframe?.invoke()
         }
         return started
+    }
+
+    /** Clears pending and in-flight codec buffers cleanly on RTSP FLUSH. */
+    @Synchronized
+    fun flush() {
+        synchronized(pendingLock) {
+            pendingKeyFrame = null
+            pendingKeyPtsUs = 0L
+        }
+        slowStreak = 0
+        try {
+            if (running.get()) codec?.flush()
+        } catch (_: Throwable) {}
     }
 
     /**
@@ -175,6 +193,9 @@ class HardwareVideoDecoder(
             while (outIdx >= 0) {
                 val decodeMs = (System.nanoTime() - startNs) / 1_000_000f
                 if (decodeMs > 33f) slowStreak++ else slowStreak = 0
+                if (firstDecodedLogged.compareAndSet(false, true)) {
+                    CarPlayHandshakeLog.record("MediaCodec decoded first frame ($selectedCodecName, ${"%.1f".format(decodeMs)}ms)")
+                }
                 c.releaseOutputBuffer(outIdx, true)
                 outIdx = c.dequeueOutputBuffer(bufferInfo, 0)
             }

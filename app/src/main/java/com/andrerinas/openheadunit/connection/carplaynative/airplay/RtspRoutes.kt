@@ -11,7 +11,7 @@ object RtspRoutes {
     const val CONTENT_PAIRING = "application/pairing+tlv8"
     const val CONTENT_OCTET = "application/octet-stream"
 
-    enum class Route { Setup, Record, Teardown, PairSetup, PairVerify, AuthSetup, Info, Command, Feedback, Options, Other, NeedsPairVerify }
+    enum class Route { Setup, Record, Flush, Teardown, PairSetup, PairVerify, AuthSetup, Info, Command, Feedback, Options, Other, NeedsPairVerify }
 
     private val OPEN_PATHS = listOf("/info", "/pair-setup", "/pair-verify", "/auth-setup")
 
@@ -21,6 +21,7 @@ object RtspRoutes {
         return when (method) {
             "SETUP" -> Route.Setup
             "RECORD" -> Route.Record
+            "FLUSH" -> Route.Flush
             "TEARDOWN" -> Route.Teardown
             else -> when {
                 lower.endsWith("/pair-setup") -> Route.PairSetup
@@ -35,7 +36,7 @@ object RtspRoutes {
         }
     }
 
-    private val STREAM_METHODS = setOf("SETUP", "RECORD", "TEARDOWN")
+    private val STREAM_METHODS = setOf("SETUP", "RECORD", "FLUSH", "TEARDOWN")
 
     /** A stream method never passes, whatever its path ends with. */
     private fun isOpen(method: String, lowerPath: String): Boolean =

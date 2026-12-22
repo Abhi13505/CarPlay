@@ -69,6 +69,7 @@ class CarPlayWirelessManager(
     private val link: () -> LinkConfig = { LinkConfig(CarPlayWirelessLink.DEFAULT, "", "") },
     private val nativeWifiDirectActive: () -> Boolean = { false },
     private val onStage: (stage: String, detail: String) -> Unit = { _, _ -> },
+    private val onFlush: () -> Unit = {},
 ) : Closeable {
 
     /** The link the user chose, read at each [start]. */
@@ -78,7 +79,7 @@ class CarPlayWirelessManager(
     private val storage = AirPlayStorage(
         File(CarPlayIdentityFile.privateDir(appContext), "carplay/airplay"),
     )
-    private val product = CarPlayNativeProduct("Open Headunit", "OpenHeadunit1,1", "Open Headunit", BuildConfig.VERSION_NAME, "1.0")
+    private val product = CarPlayNativeProduct("CarPlay", "CarPlay,1", "CarPlay", BuildConfig.VERSION_NAME, "1.0")
     private val base64: (String) -> ByteArray = { android.util.Base64.decode(it, android.util.Base64.DEFAULT) }
 
     private val running = AtomicBoolean(false)
@@ -304,7 +305,7 @@ class CarPlayWirelessManager(
             )
             try {
                 airPlayPort = airPlay.start()
-                CarPlayHandshakeLog.record("AirPlay bound ${bind.hostAddress}:$airPlayPort (SO_REUSEADDR)")
+                CarPlayHandshakeLog.record("AirPlay bound ${bind.hostAddress}:$airPlayPort (SO_REUSEADDR, TCP_NODELAY)")
                 return airPlay
             } catch (e: Exception) {
                 lastError = e
@@ -325,10 +326,13 @@ class CarPlayWirelessManager(
             config = CarPlayMdnsResponder.Config(
                 displayName = product.name,
                 deviceIdMac = macText,
-                model = product.modelIdentifier,
+                model = "CarPlay,1",
                 pairingId = pairingId,
                 publicKeyHex = publicKeyHex,
                 airPlayPort = airPlayPort,
+                sourceVersion = "220.68",
+                features = "0x5A7FFFF7,0x1E",
+                flags = "0x4",
             ),
             bindAddress = wifi.ipv4,
             interfaceName = wifi.interfaceName,
@@ -427,15 +431,16 @@ class CarPlayWirelessManager(
             return start()
         }
 
-        // Drop any half-open session or stale iAP2 runner.
-        synchronized(sessionLock) {
-            if (!isLive) {
-                sessionActive = false
-            }
+        // NEVER tear down an active TCP/RTSP handshake or live session when Connect Now is tapped.
+        val handshakeActive = synchronized(sessionLock) { sessionActive || isLive }
+        if (handshakeActive) {
+            CarPlayHandshakeLog.record("Connect Now ignored: active AirPlay TCP/RTSP handshake or live session in progress")
+            if (isLive) onRaiseScreen()
+            return true
         }
+
         activeIap2Runner?.stop()
         activeIap2Runner = null
-        runCatching { server?.disconnectCurrent("connect now reset") }
 
         val config = activeConfig
         var wifi = CarPlayWirelessLinkPolicy.networkFor(config.link, ::resolveWifiNetwork) { currentNamedNetwork(config) }
@@ -613,6 +618,10 @@ class CarPlayWirelessManager(
             CarPlayHandshakeLog.record("AirPlay /setup complete for $peer -> ensuring ProjectionActivity visible")
             onStage("AIRPLAY_SETUP", peer)
             onRaiseScreen()
+        }
+
+        override fun onFlush() {
+            this@CarPlayWirelessManager.onFlush()
         }
 
         override fun onAuthFailed(reason: String) {

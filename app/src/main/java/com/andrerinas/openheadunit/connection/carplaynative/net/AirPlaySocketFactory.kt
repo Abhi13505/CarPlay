@@ -102,7 +102,9 @@ class JvmAirPlaySocketFactory(override val localAddress: InetAddress) : AirPlayS
         }
         return object : AirPlayTcpListener {
             override val localPort: Int get() = server.localPort
-            override fun accept(): AirPlayTcpStream = JvmTcpStream(server.accept())
+            override fun accept(): AirPlayTcpStream = JvmTcpStream(server.accept().apply {
+                runCatching { tcpNoDelay = true }
+            })
             override fun close() = server.close()
         }
     }

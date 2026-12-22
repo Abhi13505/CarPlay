@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.KeyEvent
 import android.view.View
@@ -32,7 +33,10 @@ class MainActivity : Activity() {
         private const val REQ_BT_CONNECT = 102
         private const val REQ_BT_SETTINGS = 103
         private const val REQ_HOTSPOT_PERM = 104
+        private const val CONNECT_DEBOUNCE_MS = 3_000L
     }
+
+    private var lastConnectTapMs: Long = 0L
 
     private lateinit var tvStatus: TextView
     private lateinit var tvDetail: TextView
@@ -78,7 +82,13 @@ class MainActivity : Activity() {
                 startActivity(Intent(this, ProjectionActivity::class.java))
                 return@setOnClickListener
             }
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastConnectTapMs < CONNECT_DEBOUNCE_MS) {
+                Toast.makeText(this, "Connecting — please wait...", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
             if (!ensureBtPermission(REQ_BT_CONNECT)) return@setOnClickListener
+            lastConnectTapMs = now
             ProjectionDaemonService.connectNow(this)
             updateConnectionStatus()
         }

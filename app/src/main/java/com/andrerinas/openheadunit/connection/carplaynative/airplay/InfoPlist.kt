@@ -3,6 +3,13 @@ package com.andrerinas.openheadunit.connection.carplaynative.airplay
 import com.andrerinas.openheadunit.connection.carplaynative.codec.BinaryPlist
 import com.andrerinas.openheadunit.connection.carplaynative.codec.PlistValue
 import com.andrerinas.openheadunit.connection.carplaynative.codec.PlistValue.Companion.dict
+import com.dd.plist.BinaryPropertyListWriter
+import com.dd.plist.NSArray
+import com.dd.plist.NSData
+import com.dd.plist.NSDictionary
+import com.dd.plist.NSNumber
+import com.dd.plist.NSObject
+import com.dd.plist.NSString
 
 /**
  * The reply to GET /info, built key by key as LIVI builds it. Two flags give LIVI's bytes when set:
@@ -20,6 +27,7 @@ object InfoPlist {
         val widthPixels: Long,
         val heightPixels: Long,
         val widthPhysicalMm: Long? = null,
+        val heightPhysicalMm: Long? = null,
         val fps: Long? = null,
         val viewArea: Insets? = null,
         val safeArea: Insets? = null,
@@ -60,9 +68,8 @@ object InfoPlist {
     const val STREAM_TYPE_MAIN_SCREEN = 110L
     const val STREAM_TYPE_ALT_SCREEN = 111L
 
-    private const val DISPLAY_FEATURE_KNOBS = 0x02L
-    private const val DISPLAY_FEATURE_HIGH_FIDELITY_TOUCH = 0x08L
-    private const val PRIMARY_INPUT_KNOBS = 3L
+    private const val DISPLAY_FEATURE_TOUCHSCREEN = 0x1EL
+    private const val PRIMARY_INPUT_TOUCHSCREEN = 1L
     private const val RESOURCE_SCREEN = 1L
     private const val RESOURCE_AUDIO = 2L
     private const val TRANSFER_TAKE = 1L
@@ -91,7 +98,26 @@ object InfoPlist {
     const val AUDIO_FEATURES = AUDIO or AUDIO_REDUNDANT or AUDIO_FORMAT_1 or AUDIO_FORMAT_3 or
         AUDIO_UNENCRYPTED or AUDIO_AES_MFI or BUFFERED_AUDIO
 
-    fun encode(config: Config): ByteArray = BinaryPlist.encode(build(config))
+    fun encode(config: Config): ByteArray = encodePlist(build(config))
+
+    /** Encodes a [PlistValue] tree into Apple binary plist (`bplist00`) via dd-plist 1.28. */
+    fun encodePlist(value: PlistValue): ByteArray = try {
+        BinaryPropertyListWriter.writeToArray(toDdPlist(value))
+    } catch (_: Throwable) {
+        BinaryPlist.encode(value)
+    }
+
+    private fun toDdPlist(value: PlistValue): NSObject = when (value) {
+        is PlistValue.Dict -> NSDictionary().apply {
+            for ((k, v) in value.entries) put(k, toDdPlist(v))
+        }
+        is PlistValue.Items -> NSArray(*value.items.map(::toDdPlist).toTypedArray<NSObject>())
+        is PlistValue.Text -> NSString(value.value)
+        is PlistValue.Integer -> NSNumber(value.value)
+        is PlistValue.Real -> NSNumber(value.value)
+        is PlistValue.Bool -> NSNumber(value.value)
+        is PlistValue.Data -> NSData(value.bytes)
+    }
 
     fun build(config: Config): PlistValue.Dict {
         val displays = mutableListOf(display(config.main, STREAM_TYPE_MAIN_SCREEN, MAIN_UUID, config.appearanceSetting))
@@ -311,21 +337,21 @@ object InfoPlist {
     }
 
     private fun display(d: Display, kind: Long, uuid: String, setting: Long): PlistValue {
-        val widthPhysical = d.widthPhysicalMm ?: mmAtDpi(d.widthPixels, FALLBACK_DPI)
-        val heightPhysical = maxOf(
+        val widthPhysical = d.widthPhysicalMm ?: 154L
+        val heightPhysical = d.heightPhysicalMm ?: maxOf(
             roundHalfUp(widthPhysical.toDouble() * d.heightPixels.toDouble() / maxOf(d.widthPixels, 1L).toDouble()).toLong(),
             1,
         )
         val entry = mutableListOf<Pair<String, PlistValue>>(
             "uuid" to text(uuid),
             "type" to int(kind),
-            "maxFPS" to num(d.fps ?: 60),
+            "maxFPS" to num(d.fps ?: 30),
             "widthPixels" to num(d.widthPixels),
             "heightPixels" to num(d.heightPixels),
             "widthPhysical" to num(widthPhysical),
             "heightPhysical" to num(heightPhysical),
-            "features" to int(DISPLAY_FEATURE_HIGH_FIDELITY_TOUCH or DISPLAY_FEATURE_KNOBS),
-            "primaryInputDevice" to num(PRIMARY_INPUT_KNOBS),
+            "features" to int(DISPLAY_FEATURE_TOUCHSCREEN),
+            "primaryInputDevice" to num(PRIMARY_INPUT_TOUCHSCREEN),
             "cornerMasks" to PlistValue.Bool(false),
             "adjacentViewAreas" to PlistValue.Items(emptyList()),
             "uiAppearanceMode" to int(if (d.uiNight) 1 else 0),

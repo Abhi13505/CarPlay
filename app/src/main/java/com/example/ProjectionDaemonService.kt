@@ -20,7 +20,9 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelUuid
 import android.os.PowerManager
+import android.os.SystemClock
 import com.andrerinas.openheadunit.connection.carkey.topway.CarTopwayReceiver
+import com.andrerinas.openheadunit.connection.carplaynative.airplay.AirPlayTouchReport
 
 /**
  * Persistent OEM-style background service for Topway TS7.
@@ -62,6 +64,7 @@ class ProjectionDaemonService : Service() {
         const val EXTRA_DEVICE_NAME = "extra_device_name"
 
         private const val PRIORITY_WINDOW_MS = 3_000L
+        private const val CONNECT_NOW_DEBOUNCE_MS = 3_000L
         private const val CHANNEL_ID = "carplay_daemon_channel"
         private const val NOTIF_ID = 1001
 
@@ -82,10 +85,14 @@ class ProjectionDaemonService : Service() {
 
         @Volatile var sharedDecoder: HardwareVideoDecoder? = null
         @Volatile private var activeInstance: ProjectionDaemonService? = null
+        @Volatile private var lastConnectNowMs: Long = 0L
 
         fun notifySurfaceReady(width: Int, height: Int) {
             activeInstance?.cpTransport?.onSurfaceReady(width, height)
         }
+
+        fun sendTouch(contacts: List<AirPlayTouchReport.Contact>): Boolean =
+            activeInstance?.cpTransport?.sendTouch(contacts) == true
 
         fun start(context: Context) = sendAction(context, ACTION_START)
         fun stop(context: Context) {
@@ -232,6 +239,12 @@ class ProjectionDaemonService : Service() {
                 onDisconnected()
             }
             ACTION_CONNECT_NOW -> {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastConnectNowMs < CONNECT_NOW_DEBOUNCE_MS) {
+                    CarPlayHandshakeLog.record("Connect Now ignored (3s debounce)")
+                    return START_STICKY
+                }
+                lastConnectNowMs = now
                 connectBestPairedPhone(skipMac = null, userInitiated = true)
             }
             ACTION_CONNECT_DEVICE -> {

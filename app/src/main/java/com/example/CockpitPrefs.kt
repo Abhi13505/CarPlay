@@ -42,12 +42,13 @@ object CockpitPrefs {
     private var prefs: SharedPreferences? = null
 
     @Volatile var connectionMode: Int = MODE_AUTO
-    @Volatile var resolutionPreset: Int = RES_800x480
+    @Volatile var resolutionPreset: Int = RES_1024x600
     @Volatile var densityDpi: Int = 160
     @Volatile var panelPreset: Int = PANEL_7_IN
     @Volatile var fpsCap: Int = 30
     @Volatile var decoderMode: Int = DECODER_HW_OMX
     @Volatile var dayNightMode: Int = THEME_AUTO_SOLAR_ILL
+    @Volatile var rightHandDrive: Boolean = false
 
     @Volatile var mediaBufferMs: Int = 260
     @Volatile var voiceNavBufferMs: Int = 110
@@ -81,12 +82,13 @@ object CockpitPrefs {
         val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         prefs = sp
         connectionMode = sp.getInt("connection_mode", MODE_AUTO)
-        resolutionPreset = sp.getInt("res_preset", RES_800x480)
+        resolutionPreset = sp.getInt("res_preset", RES_1024x600)
         densityDpi = sp.getInt("density_dpi", 160)
         panelPreset = sp.getInt("panel_preset", PANEL_7_IN)
         fpsCap = sp.getInt("fps_cap", 30)
         decoderMode = sp.getInt("decoder_mode", DECODER_HW_OMX)
         dayNightMode = sp.getInt("day_night_mode", THEME_AUTO_SOLAR_ILL)
+        rightHandDrive = sp.getBoolean("right_hand_drive", false)
         mediaBufferMs = sp.getInt("media_buf_ms", 260).coerceIn(220, 300)
         voiceNavBufferMs = sp.getInt("voice_buf_ms", 110).coerceIn(100, 120)
         streamMusicOverride = sp.getBoolean("stream_music_override", true)
@@ -149,7 +151,7 @@ object CockpitPrefs {
         else -> "Auto"
     }
 
-    fun displaySizeLabel(): String = if (resolutionPreset == RES_1024x600) "Sharp 1024×600" else "Smooth 800×480"
+    fun displaySizeLabel(): String = if (resolutionPreset == RES_1024x600) "Sharp 1024×600" else "Ultra-Smooth 800×480"
 
     fun dayNightLabel(): String = when (dayNightMode) {
         THEME_ALWAYS_DARK -> "Dark"

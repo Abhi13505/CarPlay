@@ -20,6 +20,7 @@ import android.widget.TextView
 import android.widget.Toast
 import com.andrerinas.openheadunit.connection.carplaynative.CarPlayIdentityFile
 import com.andrerinas.openheadunit.connection.carplaynative.CarPlayIdentityImport
+import com.andrerinas.openheadunit.connection.carplaynative.CarPlayIdentityStore
 
 /**
  * Guided 1 -> 2 -> 3 First-Time Setup checklist.
@@ -301,16 +302,23 @@ class SetupWizardActivity : Activity() {
             else -> "Phone: ${CockpitPrefs.lastPhoneName} · Hotspot saved (${CockpitPrefs.hotspotSsid})"
         }
 
-        // Step 3: CarPlay Key (iPhone only, skippable)
-        val hasKey = cpTransportProbe.hasBundledOrImportedIdentity()
-        val step3Done = hasKey || CockpitPrefs.carplayKeySkipped
-        setStepBadge(R.id.badge_step_3, R.id.tv_num_step_3, R.id.iv_check_step_3, step3Done)
-        findViewById<TextView>(R.id.tv_status_step_3).text = when {
-            hasKey -> "CarPlay identity ready — iPhone CarPlay unlocked."
-            CockpitPrefs.carplayKeySkipped -> "Skipped (Android Auto ready). Add key anytime in Settings."
-            else -> "Required for iPhone CarPlay — Skip if using Android Auto."
+        // Step 3: CarPlay Key (hidden automatically when bundled keys are present)
+        val hasBundled = CarPlayIdentityStore.hasBundledAssets(this)
+        val cardStep3 = findViewById<View>(R.id.card_step_3)
+        if (hasBundled) {
+            cardStep3.visibility = View.GONE
+        } else {
+            cardStep3.visibility = View.VISIBLE
+            val hasKey = cpTransportProbe.hasBundledOrImportedIdentity()
+            val step3Done = hasKey || CockpitPrefs.carplayKeySkipped
+            setStepBadge(R.id.badge_step_3, R.id.tv_num_step_3, R.id.iv_check_step_3, step3Done)
+            findViewById<TextView>(R.id.tv_status_step_3).text = when {
+                hasKey -> "CarPlay identity ready — iPhone CarPlay unlocked."
+                CockpitPrefs.carplayKeySkipped -> "Skipped (Android Auto ready). Add key anytime in Settings."
+                else -> "Required for iPhone CarPlay — Skip if using Android Auto."
+            }
+            findViewById<Button>(R.id.btn_import_key).text = if (hasKey) "Replace Key" else "Import CarPlay Identity"
         }
-        findViewById<Button>(R.id.btn_import_key).text = if (hasKey) "Replace Key" else "Import CarPlay Identity"
 
         // Enable Finish & Start once Steps 1 & 2 are complete
         val canFinish = step1Done && step2Done

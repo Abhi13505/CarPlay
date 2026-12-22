@@ -64,6 +64,9 @@ class AirPlayServer(
         /** /setup negotiated screen/audio streams (never blocks on a SurfaceView). */
         fun onSetupComplete(peer: String) = Unit
 
+        /** RTSP FLUSH requested by the iPhone; flush decoder and audio buffers cleanly. */
+        fun onFlush() = Unit
+
         /** An authentication or pairing step failed (/auth-setup, /pair-setup, /pair-verify, or MFi signer). */
         fun onAuthFailed(reason: String) = Unit
 
@@ -188,6 +191,7 @@ class AirPlayServer(
         private val cseq = AtomicInteger()
         private val authLogged = AtomicBoolean(false)
         private val queueLogged = AtomicBoolean(false)
+        private val feedbackCount = AtomicInteger(0)
         @Volatile private var cipher: ControlCipher? = null
         @Volatile private var eventCipher: ControlCipher? = null
         @Volatile private var eventSocket: AirPlayTcpStream? = null
@@ -297,9 +301,12 @@ class AirPlayServer(
                     }
                     Rtsp.Response(500)
                 }
-                if (route == Route.Info || route == Route.AuthSetup || route == Route.PairSetup ||
-                    route == Route.PairVerify || route == Route.Setup || route == Route.Record || route == Route.Teardown
-                ) {
+                val shouldLog = when (route) {
+                    Route.Feedback -> feedbackCount.incrementAndGet() <= 2
+                    Route.Options -> false
+                    else -> true
+                }
+                if (shouldLog) {
                     CarPlayHandshakeLog.record("RTSP $routeLabel -> ${response.status}")
                 }
                 val wire = Rtsp.buildResponse(request, response)
@@ -339,22 +346,38 @@ class AirPlayServer(
             }
             Route.Setup -> setup(request)
             Route.Record -> {
-                CarPlayHandshakeLog.record("AirPlay /record accepted (Audio-Latency: 0)")
+                CarPlayHandshakeLog.record("AirPlay /record accepted (Audio-Latency: 0) -> starting media loop")
+                listener.onSetupComplete(Ipv6Text.of(peer))
                 Rtsp.Response(headers = listOf("Audio-Latency" to "0"))
+            }
+            Route.Flush -> {
+                CarPlayHandshakeLog.record("AirPlay FLUSH -> clearing video/audio buffers")
+                listener.onFlush()
+                Rtsp.Response()
             }
             Route.Teardown -> teardown(request)
             Route.Command -> {
                 val type = (decode(request.body) as? PlistValue.Dict)?.get("type")?.asText
-                if (type != null) AppLog.d("CarPlayNative: phone command $type")
+                if (type != null) {
+                    AppLog.d("CarPlayNative: phone command $type")
+                    CarPlayHandshakeLog.record("RTSP POST /command type=$type")
+                }
                 if (type == "requestUI") {
                     AppLog.i("CarPlayNative: phone requested host UI (OEM icon tapped)")
                     listener.onRequestUi()
                 }
-                Rtsp.Response()
+                if (type == "changeModes") {
+                    Rtsp.Response(
+                        headers = listOf("Content-Type" to RtspRoutes.CONTENT_PLIST),
+                        body = InfoPlist.encodePlist(PlistValue.Dict(emptyList())),
+                    )
+                } else {
+                    Rtsp.Response()
+                }
             }
             Route.Feedback -> Rtsp.Response(
                 headers = listOf("Content-Type" to RtspRoutes.CONTENT_PLIST),
-                body = BinaryPlist.encode(PlistValue.Dict(emptyList())),
+                body = InfoPlist.encodePlist(PlistValue.Dict(emptyList())),
             )
             Route.Options -> Rtsp.Response(
                 headers = listOf("Public" to "SETUP, RECORD, TEARDOWN, FLUSH, OPTIONS, GET_PARAMETER, SET_PARAMETER, POST, GET"),
@@ -372,7 +395,7 @@ class AirPlayServer(
                 is SetupNegotiation.Request.SessionSetup -> openSession(parsed.session)
                 is SetupNegotiation.Request.Streams -> openStreams(parsed.streams, shared)
             } ?: return Rtsp.Response(400)
-            return Rtsp.Response(headers = listOf("Content-Type" to RtspRoutes.CONTENT_PLIST), body = BinaryPlist.encode(answer))
+            return Rtsp.Response(headers = listOf("Content-Type" to RtspRoutes.CONTENT_PLIST), body = InfoPlist.encodePlist(answer))
         }
 
         private fun openSession(session: SetupNegotiation.Session): PlistValue.Dict? {

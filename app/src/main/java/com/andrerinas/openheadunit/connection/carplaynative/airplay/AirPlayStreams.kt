@@ -8,6 +8,7 @@ import com.andrerinas.openheadunit.connection.carplaynative.net.AirPlayTcpStream
 import com.andrerinas.openheadunit.connection.carplaynative.net.AirPlayUdpEndpoint
 import com.andrerinas.openheadunit.decoder.video.ParameterSetInspector
 import com.andrerinas.openheadunit.utils.AppLog
+import com.example.CarPlayHandshakeLog
 import java.io.Closeable
 import java.io.IOException
 import java.net.InetAddress
@@ -133,13 +134,14 @@ internal class ScreenReceiver(
             return
         }
         lengthSize = avcc.nalLengthSize
-        video.decode(avcc.parameterSets, 0, avcc.parameterSets.size)
         val size = AnnexB.firstSpsSize(avcc.parameterSets)
         if (size != null && size != lastSize) {
             lastSize = size
             AppLog.i("CarPlayNative: video ${size.first}x${size.second}")
+            CarPlayHandshakeLog.record("H.264 SPS/PPS received: ${size.first}x${size.second} (${avcc.parameterSets.size}B, nalLen=$lengthSize)")
             events.onVideoSize(size.first, size.second)
         }
+        video.decode(avcc.parameterSets, 0, avcc.parameterSets.size)
     }
 
     private fun frame(payload: ByteArray) {
@@ -148,8 +150,37 @@ internal class ScreenReceiver(
             if (!droppedLogged) { droppedLogged = true; AppLog.w("CarPlayNative: a screen frame was dropped (no config or bad NAL lengths)") }
             return
         }
-        video.decode(annexB, 0, annexB.size)
-        if (!firstFrame) { firstFrame = true; events.onFirstFrame() }
+        if (!firstFrame) {
+            val isIdr = containsIdr(annexB)
+            CarPlayHandshakeLog.record("First H.264 frame received (${annexB.size}B, idr=$isIdr)")
+            video.decode(annexB, 0, annexB.size)
+            firstFrame = true
+            events.onFirstFrame()
+        } else {
+            video.decode(annexB, 0, annexB.size)
+        }
+    }
+
+    private fun containsIdr(data: ByteArray): Boolean {
+        var i = 0
+        val end = data.size - 4
+        while (i < end) {
+            if (data[i] == 0.toByte() && data[i + 1] == 0.toByte()) {
+                val startLen = when {
+                    data[i + 2] == 1.toByte() -> 3
+                    data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte() -> 4
+                    else -> 0
+                }
+                if (startLen > 0) {
+                    val nal = data[i + startLen].toInt() and 0x1F
+                    if (nal == 5) return true
+                    i += startLen + 1
+                    continue
+                }
+            }
+            i++
+        }
+        return false
     }
 
     private companion object {
